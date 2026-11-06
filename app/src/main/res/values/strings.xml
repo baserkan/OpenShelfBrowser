@@ -1,0 +1,23 @@
+<resources>
+    <string name="app_name">OPDS Browser</string>
+    <string name="books_placeholder">Books will appear here</string>
+    <string name="settings_title">Settings</string>
+    <string name="settings_placeholder">Settings will appear here</string>
+    <string name="open_settings">Open settings</string>
+    <string name="host_label">Host name or address</string>
+    <string name="host_hint">calibre.local or 192.168.1.10</string>
+    <string name="port_label">Port number</string>
+    <string name="port_hint">8080</string>
+    <string name="connect">Connect</string>
+    <string name="no_libraries_found">No libraries found</string>
+    <string name="libraries_loaded">Loaded %1$d libraries</string>
+    <string name="connection_not_tested">Connection has not been tested</string>
+    <string name="connection_host_required">Enter a host name or address</string>
+    <string name="connection_invalid_port">Enter a port from 1 to 65535</string>
+    <string name="connection_checking">Connecting…</string>
+    <string name="connection_succeeded">Connection successful</string>
+    <string name="opds_response_success">OPDS endpoint responded (HTTP %1$d)</string>
+    <string name="opds_response_http_error">OPDS endpoint returned HTTP %1$d</string>
+    <string name="connection_failed">Connection failed: %1$s</string>
+    <string name="unknown_error">Unknown error</string>
+</resources>

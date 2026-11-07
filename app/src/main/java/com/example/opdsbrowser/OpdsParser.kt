@@ -13,16 +13,31 @@ data class OpdsCatalog(
 
 data class OpdsMetadataField(val name: String, val value: String)
 
+data class OpdsAcquisition(
+    val format: String,
+    val href: String,
+    val mimeType: String?,
+    val sizeBytes: Long? = null
+)
+
 data class OpdsBook(
     val title: String,
+    val authors: List<String>,
     val thumbnailHref: String?,
     val coverHref: String?,
-    val metadata: List<OpdsMetadataField>
+    val metadata: List<OpdsMetadataField>,
+    val acquisitions: List<OpdsAcquisition>,
+    val downloadedRecord: DownloadedBookRecord? = null
 )
 
 data class OpdsBooksPage(
     val books: List<OpdsBook>,
-    val nextHref: String?
+    val nextHref: String?,
+    val previousHref: String?,
+    val lastHref: String?,
+    val startIndex: Int?,
+    val itemsPerPage: Int?,
+    val totalResults: Int?
 )
 
 /**
@@ -84,6 +99,11 @@ class OpdsParser {
         val parser = newParser(input)
         val books = mutableListOf<OpdsBook>()
         var nextHref: String? = null
+        var previousHref: String? = null
+        var lastHref: String? = null
+        var startIndex: Int? = null
+        var itemsPerPage: Int? = null
+        var totalResults: Int? = null
         var entryDepth = -1
         var entryId: String? = null
         var entryTitle: String? = null
@@ -96,7 +116,7 @@ class OpdsParser {
         var authorDepth = -1
         val authors = mutableListOf<String>()
         val extraFields = mutableListOf<OpdsMetadataField>()
-        val formats = mutableListOf<String>()
+        val acquisitions = mutableListOf<OpdsAcquisition>()
 
         fun finishEntry() {
             if (entryId?.startsWith(BOOK_ID_PREFIX) == true && !entryTitle.isNullOrBlank()) {
@@ -113,21 +133,24 @@ class OpdsParser {
                 entryDetails?.takeIf(String::isNotBlank)?.let {
                     metadata.add(OpdsMetadataField("Calibre details", it))
                 }
-                if (formats.isNotEmpty()) {
-                    metadata.add(OpdsMetadataField("Available formats", formats.distinct().joinToString()))
+                val availableFormats = acquisitions.map(OpdsAcquisition::format).distinct()
+                if (availableFormats.isNotEmpty()) {
+                    metadata.add(OpdsMetadataField("Available formats", availableFormats.joinToString()))
                 }
                 books.add(
                     OpdsBook(
                         title = entryTitle!!,
+                        authors = authors.toList(),
                         thumbnailHref = entryThumbnailHref,
                         coverHref = entryCoverHref,
-                        metadata = metadata
+                        metadata = metadata,
+                        acquisitions = acquisitions.distinctBy(OpdsAcquisition::href)
                     )
                 )
             }
             authors.clear()
             extraFields.clear()
-            formats.clear()
+            acquisitions.clear()
             entryDepth = -1
             authorDepth = -1
         }
@@ -135,12 +158,20 @@ class OpdsParser {
         while (parser.next() != XmlPullParser.END_DOCUMENT) {
             when (parser.eventType) {
                 XmlPullParser.START_TAG -> {
-                    if (entryDepth == -1 &&
-                        parser.name == "link" &&
-                        parser.depth == 2 &&
-                        parser.getAttributeValue(null, "rel") == NEXT_REL
-                    ) {
-                        nextHref = parser.getAttributeValue(null, "href")
+                    if (entryDepth == -1 && parser.depth == 2 && parser.name != "entry") {
+                        if (parser.name == "link") {
+                            when (parser.getAttributeValue(null, "rel")) {
+                                NEXT_REL -> nextHref = parser.getAttributeValue(null, "href")
+                                PREVIOUS_REL, "prev" -> previousHref = parser.getAttributeValue(null, "href")
+                                LAST_REL -> lastHref = parser.getAttributeValue(null, "href")
+                            }
+                        } else {
+                            when (parser.name) {
+                                "startIndex" -> startIndex = readElementText(parser).toIntOrNull()
+                                "itemsPerPage" -> itemsPerPage = readElementText(parser).toIntOrNull()
+                                "totalResults" -> totalResults = readElementText(parser).toIntOrNull()
+                            }
+                        }
                     } else if (parser.name == "entry" && entryDepth == -1) {
                         entryDepth = parser.depth
                         entryId = null
@@ -153,7 +184,7 @@ class OpdsParser {
                         entryCoverHref = null
                         authors.clear()
                         extraFields.clear()
-                        formats.clear()
+                        acquisitions.clear()
                     } else if (entryDepth != -1) {
                         if (parser.name == "author" && parser.depth == entryDepth + 1) {
                             authorDepth = parser.depth
@@ -182,12 +213,23 @@ class OpdsParser {
                                             entryThumbnailHref = href
                                         href != null && relation.endsWith("cover") ->
                                             entryCoverHref = href
-                                        relation.contains("acquisition") -> {
-                                            parser.getAttributeValue(null, "type")
+                                        relation.contains("acquisition") && href != null -> {
+                                            val mimeType = parser.getAttributeValue(null, "type")
+                                            val extension = mimeType
                                                 ?.substringAfter("/")
+                                                ?.substringBefore("+")
+                                                ?.substringAfterLast('.')
                                                 ?.takeIf(String::isNotBlank)
                                                 ?.uppercase()
-                                                ?.let(formats::add)
+                                                ?: href.substringBefore('?').substringAfterLast('.')
+                                                    .takeIf(String::isNotBlank)?.uppercase()
+                                                ?: "BOOK"
+                                            val sizeBytes = parser.getAttributeValue(null, "length")
+                                                ?.toLongOrNull()
+                                                ?.takeIf { it >= 0 }
+                                            acquisitions.add(
+                                                OpdsAcquisition(extension, href, mimeType, sizeBytes)
+                                            )
                                         }
                                     }
                                 }
@@ -214,7 +256,15 @@ class OpdsParser {
                 }
             }
         }
-        return OpdsBooksPage(books, nextHref)
+        return OpdsBooksPage(
+            books = books,
+            nextHref = nextHref,
+            previousHref = previousHref,
+            lastHref = lastHref,
+            startIndex = startIndex,
+            itemsPerPage = itemsPerPage,
+            totalResults = totalResults
+        )
     }
 
     private fun readElementText(parser: XmlPullParser): String {
@@ -250,5 +300,7 @@ class OpdsParser {
         const val BOOK_ID_PREFIX = "urn:uuid:"
         const val TITLE_CATALOG_PATH = "/opds/navcatalog/4f7469746c65"
         const val NEXT_REL = "next"
+        const val PREVIOUS_REL = "previous"
+        const val LAST_REL = "last"
     }
 }

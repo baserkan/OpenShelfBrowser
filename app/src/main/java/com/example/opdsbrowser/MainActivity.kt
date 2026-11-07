@@ -1,34 +1,50 @@
 package com.example.opdsbrowser
 
 import android.graphics.Bitmap
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.DocumentsContract
 import android.text.Editable
 import android.text.InputType
+import android.text.Spannable
+import android.text.SpannableString
 import android.text.TextWatcher
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
 import android.view.Gravity
 import android.view.View
 import android.view.animation.DecelerateInterpolator
+import android.view.inputmethod.EditorInfo
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
+import android.widget.Toast
+import android.webkit.MimeTypeMap
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.setPadding
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
@@ -43,26 +59,75 @@ class MainActivity : AppCompatActivity() {
     private lateinit var folderPickerLauncher: ActivityResultLauncher<Uri?>
     private lateinit var connectButton: Button
     private lateinit var librarySpinner: Spinner
+    private lateinit var searchField: EditText
+    private lateinit var viewModeSpinner: Spinner
     private lateinit var booksScrollView: ScrollView
     private lateinit var bookRows: LinearLayout
-    private lateinit var loadMoreButton: Button
+    private lateinit var previousPageButton: Button
+    private lateinit var pageIndicator: TextView
+    private lateinit var nextPageButton: Button
+    private lateinit var downloadButton: Button
+    private lateinit var readButton: Button
+    private lateinit var bulkDownloadButton: TextView
+    private val selectedBooks = linkedMapOf<DownloadedBookKey, OpdsBook>()
+    private val remotePageHistory = mutableListOf<RemotePageState>()
+    private var remotePageIndex = 0
+    private var remotePageGeneration = 0
+    private data class RemotePageState(
+        val page: OpdsBooksPage,
+        val bufferedBooks: List<OpdsBook>,
+        val nextFeedHref: String?
+    ) {
+        val hasMore: Boolean
+            get() = bufferedBooks.isNotEmpty() || nextFeedHref != null
+    }
+    private lateinit var downloadQueueStatus: TextView
+    private val downloadQueue = mutableListOf<DownloadRequest>()
+    private var activeDownload: DownloadRequest? = null
+    private data class DownloadRequest(
+        val book: OpdsBook,
+        val acquisition: OpdsAcquisition,
+        val folderUri: Uri,
+        val serverBaseUrl: String,
+        val key: DownloadedBookKey
+    )
     private lateinit var navButton: TextView
     private lateinit var toolbarTitle: TextView
+    private lateinit var downloadActivityIndicator: LinearLayout
+    private lateinit var downloadActivityLabel: TextView
     private lateinit var screenContainer: FrameLayout
     private lateinit var browseScreen: LinearLayout
     private var showingDetails = false
     private var drawerOpen = false
+    private var isGridView = false
+    private var isLocalLibrarySelected = false
+    private var localLibraryBooks: List<OpdsBook> = emptyList()
+    private var localPageIndex = 0
 
     private var baseUrl: String? = null
     private var libraries: List<OpdsLibrary> = emptyList()
     private var selectedLibraryHref: String? = null
     private var nextBooksHref: String? = null
+    private var previousBooksHref: String? = null
+    private var currentPageStart = 1
+    private var currentPageSize = 0
+    private var totalBookCount: Int? = null
+    private var currentLibraryBooksHref: String? = null
+    private var currentSearchText = ""
+    private var searchRunnable: Runnable? = null
+    private var suppressSearchChanges = false
+    private var currentBooksPage: OpdsBooksPage? = null
+    private var currentDetailBook: OpdsBook? = null
     private var isLoadingBooks = false
-    private var loadedBookCount = 0
     private val parser = OpdsParser()
+    private val downloadedBooksDatabase by lazy { DownloadedBooksDatabase(this) }
+    private val downloadedBookKeys = mutableSetOf<DownloadedBookKey>()
+    private val downloadedBookRecords = mutableMapOf<DownloadedBookKey, DownloadedBookRecord>()
+    private val coverCacheInProgress = mutableSetOf<DownloadedBookKey>()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val connectionExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val downloadExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val coverExecutor: ExecutorService = Executors.newFixedThreadPool(COVER_DOWNLOAD_THREADS)
     private val settings by lazy {
         getSharedPreferences("opds_settings", MODE_PRIVATE)
@@ -119,6 +184,39 @@ class MainActivity : AppCompatActivity() {
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
         toolbar.addView(toolbarTitle, LinearLayout.LayoutParams(0, dp(56), 1f))
+        downloadActivityLabel = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.rgb(75, 45, 105))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(dp(4), 0, 0, 0)
+        }
+        downloadActivityIndicator = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(6), dp(10), dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(20).toFloat()
+                setColor(Color.rgb(245, 239, 252))
+            }
+            visibility = View.GONE
+            addView(
+                android.widget.ProgressBar(
+                    this@MainActivity,
+                    null,
+                    android.R.attr.progressBarStyleSmall
+                ).apply {
+                    isIndeterminate = true
+                    contentDescription = getString(R.string.downloads_running)
+                },
+                LinearLayout.LayoutParams(dp(20), dp(20))
+            )
+            addView(downloadActivityLabel, LinearLayout.LayoutParams(dp(92), -2))
+        }
+        toolbar.addView(
+            downloadActivityIndicator,
+            LinearLayout.LayoutParams(-2, dp(40)).apply { marginStart = dp(4) }
+        )
         content.addView(toolbar)
 
         browseScreen = LinearLayout(this).apply {
@@ -126,6 +224,13 @@ class MainActivity : AppCompatActivity() {
         }
         librarySpinner = Spinner(this).apply {
             isEnabled = false
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_item,
+                listOf(getString(R.string.local_library))
+            ).apply {
+                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            }
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(
                     parent: AdapterView<*>?,
@@ -133,9 +238,15 @@ class MainActivity : AppCompatActivity() {
                     position: Int,
                     id: Long
                 ) {
-                    val library = libraries.getOrNull(position) ?: return
+                    if (position >= libraries.size) {
+                        if (!isLocalLibrarySelected) showLocalLibrary()
+                        return
+                    }
+                    val library = libraries[position]
+                    isLocalLibrarySelected = false
                     if (selectedLibraryHref != library.href) {
                         selectedLibraryHref = library.href
+                        resetSearchForLibrary()
                         loadBooks(library)
                     }
                 }
@@ -143,8 +254,66 @@ class MainActivity : AppCompatActivity() {
                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
             }
         }
+        searchField = EditText(this).apply {
+            hint = getString(R.string.search_title_or_author)
+            textSize = 15f
+            setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            inputType = android.text.InputType.TYPE_CLASS_TEXT
+            isEnabled = false
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                    searchRunnable?.let(mainHandler::removeCallbacks)
+                    startBookSearch(text.toString())
+                    true
+                } else false
+            }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    if (suppressSearchChanges) return
+                    searchRunnable?.let(mainHandler::removeCallbacks)
+                    val requestedText = s?.toString().orEmpty()
+                    searchRunnable = Runnable { startBookSearch(requestedText) }
+                    mainHandler.postDelayed(searchRunnable!!, SEARCH_DEBOUNCE_MS)
+                }
+                override fun afterTextChanged(s: Editable?) = Unit
+            })
+        }
+        viewModeSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_item,
+                listOf(getString(R.string.view_mode_list), getString(R.string.view_mode_grid))
+            ).apply {
+                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            }
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?,
+                    view: View?,
+                    position: Int,
+                    id: Long
+                ) {
+                    val showGrid = position == GRID_VIEW_POSITION
+                    if (isGridView != showGrid) {
+                        isGridView = showGrid
+                        currentBooksPage?.let { displayBooksPage(it, currentPageStart) }
+                    }
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            }
+        }
+        val selectors = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(librarySpinner, LinearLayout.LayoutParams(0, dp(56), 1f))
+            addView(searchField, LinearLayout.LayoutParams(0, dp(56), 2f))
+            addView(viewModeSpinner, LinearLayout.LayoutParams(dp(112), dp(56)))
+        }
         browseScreen.addView(
-            librarySpinner,
+            selectors,
             LinearLayout.LayoutParams(-1, dp(56)).apply {
                 setMargins(dp(16), dp(12), dp(16), dp(8))
             }
@@ -153,36 +322,77 @@ class MainActivity : AppCompatActivity() {
         bookRows = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-        loadMoreButton = Button(this).apply {
-            text = getString(R.string.load_more)
-            visibility = View.GONE
-            setOnClickListener { loadNextBooksPage() }
-        }
-        val scrollContent = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(bookRows, LinearLayout.LayoutParams(-1, -2))
-            addView(
-                loadMoreButton,
-                LinearLayout.LayoutParams(-1, dp(52)).apply {
-                    setMargins(dp(16), dp(8), dp(16), dp(16))
-                }
-            )
-        }
-        booksScrollView = ScrollView(this).apply {
-            isFillViewport = true
-            addView(scrollContent, FrameLayout.LayoutParams(-1, -2))
-            setOnScrollChangeListener { _, _, scrollY, _, _ ->
-                val scrollContentView = getChildAt(0) ?: return@setOnScrollChangeListener
-                if (scrollContentView.bottom - (scrollY + height) <= dp(220)) {
-                    loadNextBooksPage()
+        previousPageButton = Button(this).apply {
+            text = getString(R.string.previous_page)
+            isEnabled = false
+            setOnClickListener {
+                if (isLocalLibrarySelected) {
+                    showLocalLibraryPage(localPageIndex - 1)
+                } else {
+                    showRemotePage(remotePageIndex - 1)
                 }
             }
+        }
+        pageIndicator = TextView(this).apply {
+            text = ""
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(Color.rgb(60, 65, 70))
+            maxLines = 2
+        }
+        nextPageButton = Button(this).apply {
+            text = getString(R.string.next_page)
+            isEnabled = false
+            setOnClickListener {
+                if (isLocalLibrarySelected) {
+                    showLocalLibraryPage(localPageIndex + 1)
+                } else {
+                    showRemotePage(remotePageIndex + 1)
+                }
+            }
+        }
+        val paginationBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(previousPageButton, LinearLayout.LayoutParams(0, dp(48), 1f))
+            addView(pageIndicator, LinearLayout.LayoutParams(dp(170), dp(52)))
+            addView(nextPageButton, LinearLayout.LayoutParams(0, dp(48), 1f))
+        }
+        browseScreen.addView(
+            paginationBar,
+            LinearLayout.LayoutParams(-1, dp(60)).apply {
+                setMargins(dp(12), dp(4), dp(12), dp(4))
+            }
+        )
+        booksScrollView = ScrollView(this).apply {
+            isFillViewport = true
+            addView(bookRows, FrameLayout.LayoutParams(-1, -2))
         }
         browseScreen.addView(booksScrollView, LinearLayout.LayoutParams(-1, 0, 1f))
         showBooksMessage(R.string.books_placeholder)
         screenContainer = FrameLayout(this).apply {
             addView(browseScreen, FrameLayout.LayoutParams(-1, -1))
         }
+        bulkDownloadButton = TextView(this).apply {
+            textSize = 16f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(13), dp(18), dp(13))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(28).toFloat()
+                setColor(Color.rgb(103, 45, 175))
+            }
+            elevation = dp(8).toFloat()
+            visibility = View.GONE
+            setOnClickListener { enqueueSelectedBooks() }
+        }
+        screenContainer.addView(
+            bulkDownloadButton,
+            FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
+                setMargins(0, 0, dp(18), dp(76))
+            }
+        )
         content.addView(screenContainer, LinearLayout.LayoutParams(-1, 0, 1f))
         root.addView(content, FrameLayout.LayoutParams(-1, -1))
 
@@ -294,6 +504,27 @@ class MainActivity : AppCompatActivity() {
         })
         setContentView(root)
 
+        connectionExecutor.execute {
+            val savedDownloads = runCatching { reconcileDownloadedBooks() }
+                .getOrDefault(emptyList())
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                downloadedBookKeys.clear()
+                downloadedBookRecords.clear()
+                savedDownloads.forEach { record ->
+                    downloadedBookKeys.add(record.key)
+                    downloadedBookRecords[record.key] = record
+                }
+                librarySpinner.isEnabled = libraries.isNotEmpty() || downloadedBookRecords.isNotEmpty()
+                if (isLocalLibrarySelected || (libraries.isEmpty() && downloadedBookRecords.isNotEmpty())) {
+                    showLocalLibrary()
+                } else {
+                    currentBooksPage?.let { displayBooksPage(it, currentPageStart) }
+                }
+                currentDetailBook?.let(::updateDownloadButton)
+            }
+        }
+
         val savedHost = settings.getString(KEY_HOST, "").orEmpty()
         val savedPort = settings.getString(KEY_PORT, "").orEmpty()
         if (savedHost.isNotBlank() && savedPort.isNotBlank()) {
@@ -373,8 +604,18 @@ class MainActivity : AppCompatActivity() {
                     baseUrl = requestedBaseUrl
                     libraries = emptyList()
                     selectedLibraryHref = null
-                    librarySpinner.isEnabled = false
+                    isLocalLibrarySelected = false
+                    searchField.isEnabled = false
+                    librarySpinner.adapter = ArrayAdapter(
+                        this,
+                        android.R.layout.simple_spinner_item,
+                        listOf(getString(R.string.local_library))
+                    ).apply {
+                        setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+                    }
+                    librarySpinner.isEnabled = downloadedBookRecords.isNotEmpty()
                     showBooksMessage(R.string.no_libraries_found)
+                    if (downloadedBookRecords.isNotEmpty()) librarySpinner.setSelection(0)
                     connectionStatus.setText(R.string.no_libraries_found)
                 } else {
                     baseUrl = requestedBaseUrl
@@ -383,11 +624,12 @@ class MainActivity : AppCompatActivity() {
                     librarySpinner.adapter = ArrayAdapter(
                         this,
                         android.R.layout.simple_spinner_item,
-                        libraries.map(OpdsLibrary::name)
+                        libraries.map(OpdsLibrary::name) + getString(R.string.local_library)
                     ).apply {
                         setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
                     }
                     librarySpinner.isEnabled = true
+                    searchField.isEnabled = true
                     librarySpinner.setSelection(0)
                     if (selectedLibraryHref != libraries.first().href) {
                         selectedLibraryHref = libraries.first().href
@@ -402,8 +644,167 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadBooks(library: OpdsLibrary) {
+    private fun resetSearchForLibrary() {
+        searchRunnable?.let(mainHandler::removeCallbacks)
+        currentSearchText = ""
+        suppressSearchChanges = true
+        searchField.setText("")
+        suppressSearchChanges = false
+    }
+
+    private fun showLocalLibrary() {
+        isLocalLibrarySelected = true
+        selectedLibraryHref = null
+        searchField.isEnabled = false
+        resetSearchForLibrary()
+        localLibraryBooks = downloadedBookRecords.values
+            .sortedBy { it.title.lowercase() }
+            .map { record ->
+                OpdsBook(
+                    title = record.title,
+                    authors = record.authors,
+                    thumbnailHref = record.thumbnailHref,
+                    coverHref = record.coverHref,
+                    metadata = record.metadata,
+                    acquisitions = emptyList(),
+                    downloadedRecord = record
+                )
+            }
+        if (localLibraryBooks.isEmpty()) {
+            localPageIndex = 0
+            totalBookCount = 0
+            nextBooksHref = null
+            previousBooksHref = null
+            currentBooksPage = OpdsBooksPage(
+                books = emptyList(),
+                nextHref = null,
+                previousHref = null,
+                lastHref = null,
+                startIndex = 1,
+                itemsPerPage = LOCAL_LIBRARY_PAGE_SIZE,
+                totalResults = 0
+            )
+            bookRows.removeAllViews()
+            showBooksMessage(R.string.local_library_empty)
+            pageIndicator.text = getString(R.string.book_count, 0)
+            updatePaginationButtons()
+        } else {
+            showLocalLibraryPage(0)
+        }
+        scheduleMissingLocalCoverCache()
+    }
+
+    private fun showLocalLibraryPage(pageIndex: Int) {
+        val pageCount = (localLibraryBooks.size + LOCAL_LIBRARY_PAGE_SIZE - 1) / LOCAL_LIBRARY_PAGE_SIZE
+        localPageIndex = pageIndex.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+        val start = localPageIndex * LOCAL_LIBRARY_PAGE_SIZE
+        val books = localLibraryBooks.drop(start).take(LOCAL_LIBRARY_PAGE_SIZE)
+        val page = OpdsBooksPage(
+            books = books,
+            nextHref = if (localPageIndex < pageCount - 1) LOCAL_LIBRARY_PAGE_HREF else null,
+            previousHref = if (localPageIndex > 0) LOCAL_LIBRARY_PAGE_HREF else null,
+            lastHref = null,
+            startIndex = start + 1,
+            itemsPerPage = LOCAL_LIBRARY_PAGE_SIZE,
+            totalResults = localLibraryBooks.size
+        )
+        totalBookCount = localLibraryBooks.size
+        displayBooksPage(page, start + 1)
+    }
+
+    private fun startBookSearch(input: String) {
+        val terms = input.trim()
+        if (terms == currentSearchText) return
+        currentSearchText = terms
+        totalBookCount = null
+        val href = if (terms.isBlank()) {
+            currentLibraryBooksHref
+        } else {
+            buildCalibreSearchUrl(terms)
+        } ?: return
+        loadBooksPage(href, fallbackStart = 1)
+    }
+
+    private fun showBooksByAuthor(author: String) {
+        if (isLocalLibrarySelected) {
+            localLibraryBooks = downloadedBookRecords.values
+                .filter { record -> record.authors.any { it.equals(author, ignoreCase = true) } }
+                .sortedBy { it.title.lowercase() }
+                .map { record ->
+                    OpdsBook(
+                        title = record.title,
+                        authors = record.authors,
+                        thumbnailHref = record.thumbnailHref,
+                        coverHref = record.coverHref,
+                        metadata = record.metadata,
+                        acquisitions = emptyList(),
+                        downloadedRecord = record
+                    )
+                }
+            isGridView = false
+            viewModeSpinner.setSelection(0)
+            showLocalLibraryPage(0)
+            showBookList()
+            return
+        }
+
+        var escapedAuthor = author.replace("\\", "\\\\").replace("\"", "\\\"")
+        if (author.firstOrNull() in setOf('=', '~', '^')) {
+            escapedAuthor = "\\" + escapedAuthor
+        }
+        val quotedAuthor = "\"" + escapedAuthor + "\""
         val serverBaseUrl = baseUrl ?: return
+        val searchEndpoint = URL(URL(serverBaseUrl), "opds/search").toString()
+        val uriBuilder = Uri.parse(searchEndpoint).buildUpon()
+            .appendPath("author:$quotedAuthor")
+        val libraryUri = selectedLibraryHref
+            ?.let { URL(URL(serverBaseUrl), it).toString() }
+            ?.let(Uri::parse)
+        libraryUri?.getQueryParameter("library_id")
+            ?.takeIf(String::isNotBlank)
+            ?.let { uriBuilder.appendQueryParameter("library_id", it) }
+
+        currentSearchText = author
+        totalBookCount = null
+        suppressSearchChanges = true
+        searchField.setText(author)
+        suppressSearchChanges = false
+        isGridView = false
+        viewModeSpinner.setSelection(0)
+        showBookList()
+        loadBooksPage(uriBuilder.build().toString(), fallbackStart = 1)
+    }
+
+    private fun buildCalibreSearchUrl(input: String): String {
+        val serverBaseUrl = baseUrl ?: return ""
+        val expression = input.split(Regex("\\s+"))
+            .filter(String::isNotBlank)
+            .joinToString(" or ") { term ->
+                var escaped = term.replace("\\", "\\\\").replace("\"", "\\\"")
+                if (term.firstOrNull() in setOf('=', '~', '^')) {
+                    escaped = "\\" + escaped
+                }
+                val quoted = "\"" + escaped + "\""
+                "(title:" + quoted + " or author:" + quoted + ")"
+            }
+        val searchEndpoint = URL(URL(serverBaseUrl), "opds/search").toString()
+        val uriBuilder = Uri.parse(searchEndpoint).buildUpon()
+            .appendPath(expression)
+        val libraryUri = selectedLibraryHref
+            ?.let { URL(URL(serverBaseUrl), it).toString() }
+            ?.let(Uri::parse)
+        val libraryId = libraryUri?.getQueryParameter("library_id")
+        if (!libraryId.isNullOrBlank()) {
+            uriBuilder.appendQueryParameter("library_id", libraryId)
+        }
+        return uriBuilder.build().toString()
+    }
+
+    private fun loadBooks(library: OpdsLibrary) {
+
+        val serverBaseUrl = baseUrl ?: return
+        val requestGeneration = resetRemotePages()
+        currentLibraryBooksHref = null
         resetBookList(R.string.loading_books)
         connectionStatus.setText(R.string.loading_books)
 
@@ -413,15 +814,22 @@ class MainActivity : AppCompatActivity() {
                 val catalog = fetchXml(libraryFeedUrl, parser::parseCatalog)
                 val booksHref = catalog.allBooksHref
                     ?: throw IOException(getString(R.string.book_feed_not_found))
-                fetchXml(URL(libraryFeedUrl, booksHref), parser::parseBooksPage)
+                val firstFeedPage = fetchBooksPageWithTotal(serverBaseUrl, booksHref)
+                booksHref to fetchAggregatedRemotePage(
+                    serverBaseUrl,
+                    startIndex = 1,
+                    firstFeedPage = firstFeedPage
+                )
             }
 
             mainHandler.post {
-                if (isFinishing || isDestroyed || selectedLibraryHref != library.href) {
+                if (isFinishing || isDestroyed || selectedLibraryHref != library.href ||
+                    remotePageGeneration != requestGeneration
+                ) {
                     return@post
                 }
-                val page = result.getOrNull()
-                if (page == null) {
+                val resultPair = result.getOrNull()
+                if (resultPair == null) {
                     showBooksMessage(
                         R.string.connection_failed,
                         result.exceptionOrNull()?.localizedMessage ?: getString(R.string.unknown_error)
@@ -431,84 +839,297 @@ class MainActivity : AppCompatActivity() {
                         result.exceptionOrNull()?.localizedMessage ?: getString(R.string.unknown_error)
                     )
                 } else {
-                    bookRows.removeAllViews()
-                    loadedBookCount = 0
-                    appendBooksPage(page)
+                    currentLibraryBooksHref = resultPair.first
+                    remotePageHistory.add(resultPair.second)
+                    remotePageIndex = 0
+                    displayRemotePage(0)
                 }
             }
         }
     }
 
-    private fun loadNextBooksPage() {
-        val href = nextBooksHref ?: return
+    private fun fetchBooksPageWithTotal(serverBaseUrl: String, href: String): OpdsBooksPage {
+        val currentUrl = URL(URL(serverBaseUrl), href)
+        val page = fetchXml(currentUrl, parser::parseBooksPage)
+        if (page.totalResults != null || page.lastHref.isNullOrBlank()) return page
+
+        val lastUrl = URL(URL(serverBaseUrl), page.lastHref)
+        val lastPage = if (currentUrl.toExternalForm() == lastUrl.toExternalForm()) {
+            page
+        } else {
+            fetchXml(lastUrl, parser::parseBooksPage)
+        }
+        val lastOffset = Uri.parse(lastUrl.toString()).getQueryParameter("offset")?.toIntOrNull()
+        val total = lastOffset?.plus(lastPage.books.size)
+            ?: lastPage.startIndex?.let { it + lastPage.books.size - 1 }
+        return page.copy(totalResults = total)
+    }
+
+    private fun loadBooksPage(href: String, fallbackStart: Int) {
         val serverBaseUrl = baseUrl ?: return
         val libraryHref = selectedLibraryHref ?: return
         if (isLoadingBooks) return
 
+        val requestGeneration = resetRemotePages()
         isLoadingBooks = true
-        loadMoreButton.isEnabled = false
-        loadMoreButton.setText(R.string.loading_more)
-
+        previousPageButton.isEnabled = false
+        nextPageButton.isEnabled = false
+        pageIndicator.setText(R.string.loading_books)
         connectionExecutor.execute {
             val result = runCatching {
-                fetchXml(URL(URL(serverBaseUrl), href), parser::parseBooksPage)
+                val firstFeedPage = fetchBooksPageWithTotal(serverBaseUrl, href)
+                fetchAggregatedRemotePage(
+                    serverBaseUrl,
+                    startIndex = fallbackStart,
+                    firstFeedPage = firstFeedPage
+                )
             }
-
             mainHandler.post {
-                if (isFinishing || isDestroyed || selectedLibraryHref != libraryHref) {
+                if (isFinishing || isDestroyed || selectedLibraryHref != libraryHref ||
+                    remotePageGeneration != requestGeneration
+                ) {
                     return@post
                 }
                 isLoadingBooks = false
-                loadMoreButton.isEnabled = true
-                val page = result.getOrNull()
-                if (page == null) {
-                    loadMoreButton.setText(R.string.load_more)
+                val pageState = result.getOrNull()
+                if (pageState == null) {
+                    val errorMessage = result.exceptionOrNull()?.localizedMessage
+                        ?: getString(R.string.unknown_error)
+                    if (currentSearchText.isNotBlank() && errorMessage.contains("HTTP 404")) {
+                        showBooksMessage(R.string.no_books_found)
+                        pageIndicator.text = getString(R.string.book_count, 0)
+                        connectionStatus.setText(R.string.no_books_found)
+                    } else {
+                        updatePaginationButtons()
+                        connectionStatus.text = getString(R.string.connection_failed, errorMessage)
+                    }
+                } else {
+                    remotePageHistory.add(pageState)
+                    remotePageIndex = 0
+                    displayRemotePage(0)
+                }
+            }
+        }
+    }
+
+    private fun resetRemotePages(): Int {
+        remotePageGeneration++
+        remotePageHistory.clear()
+        remotePageIndex = 0
+        return remotePageGeneration
+    }
+
+    private fun fetchAggregatedRemotePage(
+        serverBaseUrl: String,
+        startIndex: Int,
+        firstFeedPage: OpdsBooksPage? = null,
+        bufferedBooks: List<OpdsBook> = emptyList(),
+        initialNextHref: String? = null,
+        initialTotalResults: Int? = null
+    ): RemotePageState {
+        val collectedBooks = bufferedBooks.toMutableList()
+        var nextFeedHref = initialNextHref
+        var totalResults = initialTotalResults
+
+        if (firstFeedPage != null) {
+            collectedBooks.addAll(firstFeedPage.books)
+            nextFeedHref = firstFeedPage.nextHref
+            totalResults = firstFeedPage.totalResults
+        }
+
+        val visitedHrefs = mutableSetOf<String>()
+        var requests = 0
+        while (collectedBooks.size < APP_PAGE_SIZE && !nextFeedHref.isNullOrBlank()) {
+            if (!visitedHrefs.add(nextFeedHref) || requests++ >= MAX_FEED_PAGES_PER_APP_PAGE) {
+                nextFeedHref = null
+                break
+            }
+            val feedPage = fetchXml(
+                URL(URL(serverBaseUrl), nextFeedHref),
+                parser::parseBooksPage
+            )
+            totalResults = totalResults ?: feedPage.totalResults
+            if (feedPage.books.isEmpty()) {
+                nextFeedHref = null
+                break
+            }
+            collectedBooks.addAll(feedPage.books)
+            nextFeedHref = feedPage.nextHref
+        }
+
+        if (totalResults == null && nextFeedHref == null) {
+            totalResults = startIndex + collectedBooks.size - 1
+        }
+        return RemotePageState(
+            page = OpdsBooksPage(
+                books = collectedBooks.take(APP_PAGE_SIZE),
+                nextHref = null,
+                previousHref = null,
+                lastHref = null,
+                startIndex = startIndex,
+                itemsPerPage = APP_PAGE_SIZE,
+                totalResults = totalResults
+            ),
+            bufferedBooks = collectedBooks.drop(APP_PAGE_SIZE),
+            nextFeedHref = nextFeedHref
+        )
+    }
+
+    private fun showRemotePage(pageIndex: Int) {
+        if (isLoadingBooks || pageIndex < 0) return
+        if (pageIndex < remotePageHistory.size) {
+            remotePageIndex = pageIndex
+            displayRemotePage(pageIndex)
+            return
+        }
+        val lastPage = remotePageHistory.lastOrNull() ?: return
+        if (pageIndex != remotePageHistory.size || !lastPage.hasMore) return
+        val serverBaseUrl = baseUrl ?: return
+        val libraryHref = selectedLibraryHref ?: return
+        val requestGeneration = remotePageGeneration
+        val nextStartIndex = (lastPage.page.startIndex ?: 1) + lastPage.page.books.size
+        isLoadingBooks = true
+        previousPageButton.isEnabled = false
+        nextPageButton.isEnabled = false
+        pageIndicator.setText(R.string.loading_books)
+
+        connectionExecutor.execute {
+            val result = runCatching {
+                fetchAggregatedRemotePage(
+                    serverBaseUrl = serverBaseUrl,
+                    startIndex = nextStartIndex,
+                    bufferedBooks = lastPage.bufferedBooks,
+                    initialNextHref = lastPage.nextFeedHref,
+                    initialTotalResults = lastPage.page.totalResults
+                )
+            }
+            mainHandler.post {
+                if (isFinishing || isDestroyed || selectedLibraryHref != libraryHref ||
+                    remotePageGeneration != requestGeneration
+                ) {
+                    return@post
+                }
+                isLoadingBooks = false
+                val nextPage = result.getOrNull()
+                if (nextPage == null) {
+                    updatePaginationButtons()
                     connectionStatus.text = getString(
                         R.string.connection_failed,
                         result.exceptionOrNull()?.localizedMessage ?: getString(R.string.unknown_error)
                     )
                 } else {
-                    appendBooksPage(page)
+                    remotePageHistory.add(nextPage)
+                    remotePageIndex = pageIndex
+                    displayRemotePage(pageIndex)
                 }
             }
         }
     }
 
-    private fun appendBooksPage(page: OpdsBooksPage) {
-        page.books.forEach(::addBookRow)
-        loadedBookCount += page.books.size
-        nextBooksHref = page.nextHref
-        isLoadingBooks = false
+    private fun displayRemotePage(pageIndex: Int) {
+        val state = remotePageHistory.getOrNull(pageIndex) ?: return
+        val hasNext = state.hasMore || pageIndex < remotePageHistory.lastIndex
+        val page = state.page.copy(
+            nextHref = if (hasNext) REMOTE_PAGE_LINK else null,
+            previousHref = if (pageIndex > 0) REMOTE_PAGE_LINK else null
+        )
+        displayBooksPage(page, page.startIndex ?: 1)
+    }
 
-        if (loadedBookCount == 0) {
+    private fun displayBooksPage(page: OpdsBooksPage, fallbackStart: Int) {
+        bookRows.removeAllViews()
+        if (isGridView) {
+            addBookGrid(page.books)
+        } else {
+            page.books.forEach(::addBookRow)
+        }
+        currentBooksPage = page
+        nextBooksHref = page.nextHref
+        previousBooksHref = page.previousHref
+        currentPageStart = page.startIndex ?: fallbackStart
+        currentPageSize = page.books.size
+        page.totalResults?.let { totalBookCount = it }
+        if (page.books.isEmpty()) totalBookCount = 0
+        isLoadingBooks = false
+        booksScrollView.scrollTo(0, 0)
+
+        if (page.books.isEmpty()) {
             showBooksMessage(R.string.no_books_found)
         }
-        loadMoreButton.visibility =
-            if (nextBooksHref == null) View.GONE else View.VISIBLE
-        loadMoreButton.isEnabled = true
-        loadMoreButton.setText(R.string.load_more)
-        connectionStatus.text = getString(R.string.books_loaded, loadedBookCount)
+        val endIndex = currentPageStart + page.books.size - 1
+        pageIndicator.text = if (page.books.isEmpty()) {
+            getString(R.string.book_count, 0)
+        } else {
+            totalBookCount?.let {
+                getString(R.string.page_range, currentPageStart, endIndex, it)
+            } ?: getString(R.string.page_range_without_total, currentPageStart, endIndex)
+        }
+        updatePaginationButtons()
+        connectionStatus.text = getString(R.string.books_loaded, page.books.size)
+    }
+
+    private fun updatePaginationButtons() {
+        previousPageButton.isEnabled = !isLoadingBooks && previousBooksHref != null
+        nextPageButton.isEnabled = !isLoadingBooks && nextBooksHref != null
     }
 
     private fun addBookRow(book: OpdsBook) {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(16), dp(10))
+            gravity = Gravity.TOP
+            setPadding(dp(12), dp(10), dp(14), dp(10))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(if (isBookSelected(book)) Color.rgb(239, 232, 250) else Color.rgb(247, 248, 242))
+                setStroke(
+                    if (isBookSelected(book)) dp(2) else dp(1),
+                    if (isBookSelected(book)) Color.rgb(103, 45, 175) else Color.rgb(225, 227, 220)
+                )
+            }
+            elevation = dp(2).toFloat()
+            setOnClickListener { onBookItemTapped(book) }
+            setOnLongClickListener {
+                toggleBookSelection(book)
+                true
+            }
         }
         val cover = ImageView(this).apply {
             contentDescription = book.title
             scaleType = ImageView.ScaleType.CENTER_CROP
-            setBackgroundColor(Color.rgb(232, 233, 235))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(8).toFloat()
+                setColor(Color.rgb(232, 233, 235))
+            }
+            clipToOutline = true
             val thumbnailHref = book.thumbnailHref ?: book.coverHref
             thumbnailHref?.let { href ->
-                val currentBaseUrl = baseUrl ?: return@let
                 tag = href
-                loadCoverAsync(this, currentBaseUrl, href)
+                loadCoverAsync(this, baseUrl, href)
             }
-            setOnClickListener { showBookDetails(book) }
+            setOnClickListener { onBookItemTapped(book) }
+            setOnLongClickListener {
+                toggleBookSelection(book)
+                true
+            }
         }
-        row.addView(cover, LinearLayout.LayoutParams(dp(76), dp(108)))
+        val coverFrame = FrameLayout(this).apply {
+            addView(cover, FrameLayout.LayoutParams(-1, -1))
+            if (isBookDownloaded(book)) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "✓"
+                    textSize = 14f
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.rgb(57, 112, 54))
+                    }
+                }, FrameLayout.LayoutParams(dp(26), dp(26), Gravity.TOP or Gravity.END).apply {
+                    setMargins(0, dp(6), dp(6), 0)
+                })
+            }
+        }
+        row.addView(coverFrame, LinearLayout.LayoutParams(dp(90), dp(130)))
 
         val textColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -537,29 +1158,198 @@ class MainActivity : AppCompatActivity() {
             }, LinearLayout.LayoutParams(-1, -2))
         }
 
+        val metadataChips = buildList {
+            book.metadata.firstOrNull {
+                it.name.equals("Publication date", ignoreCase = true) ||
+                    it.name.equals("Date", ignoreCase = true)
+            }?.value?.let(::add)
+            book.metadata.firstOrNull { it.name.equals("Available formats", ignoreCase = true) }
+                ?.value?.split(",")?.map(String::trim)?.filter(String::isNotBlank)?.forEach(::add)
+            book.metadata.filter { it.name.equals("Category", ignoreCase = true) }
+                .map(OpdsMetadataField::value).filter(String::isNotBlank).forEach(::add)
+            book.metadata.firstOrNull { it.name.equals("Publisher", ignoreCase = true) }
+                ?.value?.let(::add)
+        }
+        if (metadataChips.isNotEmpty()) {
+            val chipRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                metadataChips.forEach { chipText ->
+                    addView(TextView(this@MainActivity).apply {
+                        text = chipText
+                        textSize = 12f
+                        setTextColor(Color.rgb(88, 85, 78))
+                        setPadding(dp(9), dp(4), dp(9), dp(4))
+                        background = GradientDrawable().apply {
+                            cornerRadius = dp(16).toFloat()
+                            setColor(Color.rgb(245, 244, 238))
+                            setStroke(dp(1), Color.rgb(228, 226, 217))
+                        }
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                    }, LinearLayout.LayoutParams(-2, -2).apply {
+                        marginEnd = dp(6)
+                    })
+                }
+            }
+            val chipsScroller = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(chipRow)
+            }
+            textColumn.addView(chipsScroller, LinearLayout.LayoutParams(-1, -2).apply {
+                topMargin = dp(5)
+            })
+        }
+
         val description = book.metadata.firstOrNull {
-            it.name.equals("Description", ignoreCase = true)
-        }?.value
+            it.name.equals("Description", ignoreCase = true) ||
+                it.name.equals("Summary", ignoreCase = true)
+        }?.value?.takeIf(String::isNotBlank)
+            ?: book.metadata.firstOrNull {
+                it.name.equals("Comments", ignoreCase = true) ||
+                    it.name.equals("Calibre details", ignoreCase = true) ||
+                    it.name.equals("Content", ignoreCase = true)
+            }?.value?.takeIf(String::isNotBlank)
         if (!description.isNullOrBlank()) {
             textColumn.addView(TextView(this).apply {
                 text = description
                 textSize = 14f
                 setTextColor(Color.rgb(70, 78, 88))
-                maxLines = 3
+                maxLines = 4
                 ellipsize = android.text.TextUtils.TruncateAt.END
-                setPadding(0, dp(5), 0, 0)
+                setPadding(0, dp(6), 0, 0)
             }, LinearLayout.LayoutParams(-1, -2))
         }
         row.addView(textColumn, LinearLayout.LayoutParams(0, -2, 1f))
 
-        bookRows.addView(row, LinearLayout.LayoutParams(-1, -2))
-        bookRows.addView(View(this).apply {
-            setBackgroundColor(Color.rgb(225, 227, 230))
-        }, LinearLayout.LayoutParams(-1, dp(1)))
+        bookRows.addView(row, LinearLayout.LayoutParams(-1, -2).apply {
+            setMargins(dp(12), dp(6), dp(12), dp(6))
+        })
+    }
+
+    private fun addBookGrid(books: List<OpdsBook>) {
+        val widthDp = resources.configuration.screenWidthDp
+        val columns = when {
+            widthDp >= 1100 -> 5
+            widthDp >= 850 -> 4
+            widthDp >= 600 -> 3
+            else -> 2
+        }
+        val rowGap = dp(12)
+        val tileWidth = (dp(widthDp - 48) - rowGap * (columns - 1)) / columns
+        val tileHeight = (tileWidth * 1.48f).toInt()
+
+        books.chunked(columns).forEach { rowBooks ->
+            val gridRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.TOP
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+            }
+            rowBooks.forEachIndexed { index, book ->
+                val tile = FrameLayout(this).apply {
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(10).toFloat()
+                        setColor(Color.rgb(232, 233, 235))
+                    }
+                    clipToOutline = true
+                    setOnClickListener { onBookItemTapped(book) }
+                    setOnLongClickListener {
+                        toggleBookSelection(book)
+                        true
+                    }
+                    if (isBookSelected(book)) {
+                        foreground = GradientDrawable().apply {
+                            cornerRadius = dp(10).toFloat()
+                            setColor(Color.TRANSPARENT)
+                            setStroke(dp(3), Color.rgb(103, 45, 175))
+                        }
+                    }
+                }
+                val cover = ImageView(this).apply {
+                    contentDescription = getString(R.string.cover_for, book.title)
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    val thumbnailHref = book.coverHref ?: book.thumbnailHref
+                    thumbnailHref?.let { href ->
+                        tag = href
+                        loadCoverAsync(this, baseUrl, href)
+                    }
+                }
+                tile.addView(cover, FrameLayout.LayoutParams(-1, -1))
+
+                val overlay = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.BOTTOM
+                    setPadding(dp(8), dp(18), dp(8), dp(8))
+                    background = GradientDrawable(
+                        GradientDrawable.Orientation.TOP_BOTTOM,
+                        intArrayOf(Color.TRANSPARENT, 0xE6000000.toInt())
+                    )
+                }
+                overlay.addView(TextView(this).apply {
+                    text = book.title
+                    textSize = 16f
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                })
+                val authors = book.metadata.firstOrNull {
+                    it.name.equals("Authors", ignoreCase = true)
+                }?.value
+                if (!authors.isNullOrBlank()) {
+                    overlay.addView(TextView(this).apply {
+                        text = authors
+                        textSize = 12f
+                        setTextColor(Color.WHITE)
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        gravity = Gravity.END
+                    })
+                }
+                tile.addView(
+                    overlay,
+                    FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM)
+                )
+                if (isBookSelected(book)) {
+                    tile.addView(TextView(this).apply {
+                        text = "✓"
+                        textSize = 14f
+                        gravity = Gravity.CENTER
+                        setTextColor(Color.WHITE)
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(Color.rgb(103, 45, 175))
+                        }
+                    }, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.TOP or Gravity.START).apply {
+                        setMargins(dp(8), dp(8), 0, 0)
+                    })
+                }
+                if (isBookDownloaded(book)) {
+                    tile.addView(TextView(this).apply {
+                        text = "✓"
+                        textSize = 14f
+                        gravity = Gravity.CENTER
+                        setTextColor(Color.WHITE)
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(Color.rgb(57, 112, 54))
+                        }
+                    }, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.TOP or Gravity.END).apply {
+                        setMargins(0, dp(8), dp(8), 0)
+                    })
+                }
+                val tileParams = LinearLayout.LayoutParams(tileWidth, tileHeight).apply {
+                    if (index > 0) marginStart = rowGap
+                }
+                gridRow.addView(tile, tileParams)
+            }
+            bookRows.addView(gridRow, LinearLayout.LayoutParams(-1, -2))
+        }
     }
 
     private fun showBookDetails(book: OpdsBook) {
         showingDetails = true
+        updateBulkDownloadButton()
+        currentDetailBook = book
         navButton.text = "‹"
         navButton.textSize = 34f
         navButton.contentDescription = getString(R.string.back_to_books)
@@ -567,49 +1357,229 @@ class MainActivity : AppCompatActivity() {
 
         val detailsContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(20), dp(16), dp(20), dp(24))
+            gravity = Gravity.START
+            setPadding(dp(16), dp(16), dp(16), dp(24))
+        }
+        fun cardBackground() = GradientDrawable().apply {
+            cornerRadius = dp(18).toFloat()
+            setColor(Color.rgb(250, 249, 246))
+            setStroke(dp(1), Color.rgb(225, 227, 220))
+        }
+        fun metadataValue(vararg names: String): String? = book.metadata.firstOrNull { field ->
+            names.any { field.name.equals(it, ignoreCase = true) }
+        }?.value?.takeIf(String::isNotBlank)
+
+        val summaryCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            background = cardBackground()
+            setPadding(dp(14), dp(14), dp(14), dp(14))
         }
         val cover = ImageView(this).apply {
             contentDescription = getString(R.string.cover_for, book.title)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            setBackgroundColor(Color.rgb(232, 233, 235))
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.rgb(232, 233, 235))
+            }
+            clipToOutline = true
             val coverHref = book.coverHref ?: book.thumbnailHref
             coverHref?.let { href ->
                 tag = href
-                baseUrl?.let { loadCoverAsync(this, it, href) }
+                loadCoverAsync(this, baseUrl, href)
             }
         }
-        detailsContent.addView(
+        val summaryCoverWidthDp = if (resources.configuration.screenWidthDp < 600) 120 else 200
+        summaryCard.addView(
             cover,
-            LinearLayout.LayoutParams(dp(220), dp(300)).apply {
-                bottomMargin = dp(20)
-            }
+            LinearLayout.LayoutParams(
+                dp(summaryCoverWidthDp),
+                dp((summaryCoverWidthDp * 1.42f).toInt())
+            )
         )
 
-        book.metadata.forEach { field ->
-            val fieldContainer = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.START
-                setPadding(dp(4), dp(10), dp(4), dp(10))
-                addView(TextView(this@MainActivity).apply {
-                    text = field.name
-                    textSize = 13f
-                    setTextColor(Color.rgb(105, 112, 120))
-                })
-                addView(TextView(this@MainActivity).apply {
-                    text = field.value
-                    textSize = 16f
-                    setTextColor(Color.rgb(35, 47, 62))
-                    setPadding(0, dp(3), 0, 0)
-                })
+        val summaryText = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.TOP
+            setPadding(dp(16), 0, 0, 0)
+        }
+        summaryText.addView(TextView(this).apply {
+            text = book.title
+            textSize = 22f
+            setTextColor(Color.rgb(55, 49, 42))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 3
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(-1, -2))
+        val detailAuthors = book.authors.ifEmpty {
+            metadataValue("Authors")?.split(",")?.map(String::trim)?.filter(String::isNotBlank).orEmpty()
+        }
+        if (detailAuthors.isNotEmpty()) {
+            val authorText = detailAuthors.joinToString(", ")
+            val authorSpannable = SpannableString(authorText)
+            var authorStart = 0
+            detailAuthors.forEach { author ->
+                val authorEnd = authorStart + author.length
+                authorSpannable.setSpan(
+                    object : ClickableSpan() {
+                        override fun onClick(widget: View) {
+                            showBooksByAuthor(author)
+                        }
+
+                        override fun updateDrawState(ds: android.text.TextPaint) {
+                            ds.color = Color.rgb(70, 100, 150)
+                            ds.isUnderlineText = true
+                        }
+                    },
+                    authorStart,
+                    authorEnd,
+                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                authorStart = authorEnd + 2
             }
-            detailsContent.addView(fieldContainer, LinearLayout.LayoutParams(-1, -2))
-            detailsContent.addView(View(this).apply {
-                setBackgroundColor(Color.rgb(225, 227, 230))
-            }, LinearLayout.LayoutParams(-1, dp(1)))
+            summaryText.addView(TextView(this).apply {
+                text = authorSpannable
+                textSize = 16f
+                setTextColor(Color.rgb(95, 89, 80))
+                movementMethod = LinkMovementMethod.getInstance()
+                setPadding(0, dp(4), 0, 0)
+            }, LinearLayout.LayoutParams(-1, -2))
         }
 
+        val summaryChips = buildList {
+            metadataValue("Publisher")?.let(::add)
+            metadataValue("Publication date", "Date")?.let(::add)
+            metadataValue("Available formats")?.split(",")
+                ?.map(String::trim)?.filter(String::isNotBlank)?.forEach(::add)
+        }
+        if (summaryChips.isNotEmpty()) {
+            val chipRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                summaryChips.forEach { chipText ->
+                    addView(TextView(this@MainActivity).apply {
+                        text = chipText
+                        textSize = 13f
+                        setTextColor(Color.rgb(88, 85, 78))
+                        setPadding(dp(9), dp(5), dp(9), dp(5))
+                        background = GradientDrawable().apply {
+                            cornerRadius = dp(16).toFloat()
+                            setColor(Color.rgb(245, 244, 238))
+                            setStroke(dp(1), Color.rgb(228, 226, 217))
+                        }
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                    }, LinearLayout.LayoutParams(-2, -2).apply {
+                        marginEnd = dp(6)
+                    })
+                }
+            }
+            summaryText.addView(HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(chipRow)
+            }, LinearLayout.LayoutParams(-1, -2).apply {
+                topMargin = dp(10)
+            })
+        }
+        val actionButtons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        readButton = Button(this).apply {
+            text = getString(R.string.read_book)
+            setOnClickListener { openDownloadedBook(book) }
+        }
+        downloadButton = Button(this).apply {
+            setOnClickListener { chooseBookFormat(book) }
+        }
+        downloadQueueStatus = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.rgb(105, 112, 120))
+            visibility = View.GONE
+        }
+        updateDownloadButton(book)
+        actionButtons.addView(readButton, LinearLayout.LayoutParams(0, dp(48), 1f))
+        actionButtons.addView(downloadButton, LinearLayout.LayoutParams(0, dp(48), 1f))
+        summaryText.addView(actionButtons, LinearLayout.LayoutParams(-1, dp(48)).apply {
+            topMargin = dp(12)
+        })
+        summaryText.addView(downloadQueueStatus, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(4)
+        })
+        summaryCard.addView(summaryText, LinearLayout.LayoutParams(0, -2, 1f))
+        detailsContent.addView(summaryCard, LinearLayout.LayoutParams(-1, -2))
+
+        val tableFields = mutableListOf<OpdsMetadataField>()
+        metadataValue("Authors")?.let { tableFields.add(OpdsMetadataField("Authors", it)) }
+        metadataValue("Available formats")?.let { tableFields.add(OpdsMetadataField("Formats", it)) }
+        metadataValue("ID")?.let { tableFields.add(OpdsMetadataField("Identifiers", it)) }
+        val sizeValue = metadataValue("File size", "Size")
+            ?.let(::formatMetadataFileSize)
+            ?: book.acquisitions.mapNotNull { acquisition ->
+                acquisition.sizeBytes?.let { size ->
+                    "${acquisition.format}: ${formatByteCount(size)}"
+                }
+            }.joinToString(", ").ifBlank { getString(R.string.size_not_provided) }
+        tableFields.add(OpdsMetadataField(getString(R.string.file_size), sizeValue))
+        val tags = book.metadata.filter { it.name.equals("Category", ignoreCase = true) }
+            .map(OpdsMetadataField::value).filter(String::isNotBlank).distinct().joinToString(", ")
+        if (tags.isNotBlank()) tableFields.add(OpdsMetadataField("Tags", tags))
+        book.metadata.filter { field ->
+            !field.name.equals("Title", ignoreCase = true) &&
+                !field.name.equals("Authors", ignoreCase = true) &&
+                !field.name.equals("ID", ignoreCase = true) &&
+                !field.name.equals("Available formats", ignoreCase = true) &&
+                !field.name.equals("Category", ignoreCase = true) &&
+                !field.name.equals("Publisher", ignoreCase = true) &&
+                !field.name.equals("Publication date", ignoreCase = true) &&
+                !field.name.equals("Date", ignoreCase = true) &&
+                !field.name.equals("Description", ignoreCase = true) &&
+                !field.name.equals("Summary", ignoreCase = true) &&
+                !field.name.equals("File size", ignoreCase = true) &&
+                !field.name.equals("Size", ignoreCase = true)
+        }.forEach(tableFields::add)
+
+        if (tableFields.isNotEmpty()) {
+            val metadataCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = cardBackground()
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+            }
+            tableFields.forEach { field ->
+                val fieldRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.TOP
+                    setPadding(0, dp(4), 0, dp(4))
+                    addView(TextView(this@MainActivity).apply {
+                        text = field.name
+                        textSize = 14f
+                        setTypeface(typeface, android.graphics.Typeface.BOLD)
+                        setTextColor(Color.rgb(105, 105, 105))
+                    }, LinearLayout.LayoutParams(dp(112), -2))
+                    addView(TextView(this@MainActivity).apply {
+                        text = field.value
+                        textSize = 15f
+                        setTextColor(Color.rgb(65, 83, 46))
+                    }, LinearLayout.LayoutParams(0, -2, 1f))
+                }
+                metadataCard.addView(fieldRow, LinearLayout.LayoutParams(-1, -2))
+            }
+            detailsContent.addView(metadataCard, LinearLayout.LayoutParams(-1, -2).apply {
+                topMargin = dp(14)
+            })
+        }
+
+        metadataValue("Description", "Summary")?.let { description ->
+            detailsContent.addView(TextView(this).apply {
+                text = description
+                textSize = 16f
+                setTextColor(Color.rgb(55, 49, 42))
+                setPadding(dp(14), dp(14), dp(14), dp(14))
+                background = cardBackground()
+            }, LinearLayout.LayoutParams(-1, -2).apply {
+                topMargin = dp(14)
+            })
+        }
+
+        bulkDownloadButton.visibility = View.GONE
         screenContainer.removeAllViews()
         screenContainer.addView(
             ScrollView(this).apply {
@@ -620,21 +1590,536 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun reconcileDownloadedBooks(): List<DownloadedBookRecord> {
+        val folderContents = querySavedFolderDocumentIds()
+        val validRecords = mutableListOf<DownloadedBookRecord>()
+        downloadedBooksDatabase.getAllRecords().forEach { record ->
+            val recordUri = Uri.parse(record.bookUri)
+            val belongsToSavedFolder = folderContents != null &&
+                runCatching { DocumentsContract.getTreeDocumentId(recordUri) }.getOrNull() ==
+                folderContents.first
+            val fileExists = if (belongsToSavedFolder) {
+                runCatching { DocumentsContract.getDocumentId(recordUri) }
+                    .getOrNull() in folderContents.second
+            } else {
+                isLocalBookFileAvailable(record.bookUri)
+            }
+
+            if (fileExists) {
+                validRecords.add(record)
+            } else {
+                deleteCachedBookCover(record.coverHref)
+                deleteCachedBookCover(record.thumbnailHref)
+                downloadedBooksDatabase.delete(record.key)
+            }
+        }
+        return validRecords
+    }
+
+    private fun scheduleMissingLocalCoverCache() {
+        val serverBaseUrl = baseUrl ?: return
+        downloadedBookRecords.values.forEach { record ->
+            val sourceHref = record.coverHref ?: record.thumbnailHref ?: return@forEach
+            if (Uri.parse(sourceHref).scheme in setOf("file", "content") ||
+                !coverCacheInProgress.add(record.key)
+            ) {
+                return@forEach
+            }
+            val book = OpdsBook(
+                title = record.title,
+                authors = record.authors,
+                thumbnailHref = record.thumbnailHref,
+                coverHref = record.coverHref,
+                metadata = record.metadata,
+                acquisitions = emptyList(),
+                downloadedRecord = record
+            )
+            coverExecutor.execute {
+                val cachedCoverUri = runCatching {
+                    cacheBookCover(book, serverBaseUrl, record.key)
+                }.getOrNull()
+                val updatedRecord = cachedCoverUri?.let { uri ->
+                    record.copy(coverHref = uri, thumbnailHref = uri)
+                }
+                if (updatedRecord != null) {
+                    runCatching { downloadedBooksDatabase.recordDownload(updatedRecord) }
+                }
+                mainHandler.post {
+                    coverCacheInProgress.remove(record.key)
+                    if (isFinishing || isDestroyed || updatedRecord == null) return@post
+                    downloadedBookRecords[record.key] = updatedRecord
+                    if (isLocalLibrarySelected) {
+                        val scrollY = booksScrollView.scrollY
+                        showLocalLibrary()
+                        booksScrollView.post { booksScrollView.scrollTo(0, scrollY) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun querySavedFolderDocumentIds(): Pair<String, Set<String>>? {
+        val savedFolderUri = settings.getString(KEY_LOCAL_FOLDER_URI, null)
+            ?.let(Uri::parse) ?: return null
+        return runCatching {
+            val treeDocumentId = DocumentsContract.getTreeDocumentId(savedFolderUri)
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+                savedFolderUri,
+                treeDocumentId
+            )
+            val cursor = contentResolver.query(
+                childrenUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
+                null,
+                null,
+                null
+            ) ?: return null
+            val documentIds = cursor.use {
+                val idColumn = it.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                buildSet {
+                    if (idColumn >= 0) {
+                        while (it.moveToNext()) add(it.getString(idColumn))
+                    }
+                }
+            }
+            treeDocumentId to documentIds
+        }.getOrNull()
+    }
+
+    private fun isLocalBookFileAvailable(bookUri: String): Boolean = try {
+        contentResolver.openFileDescriptor(Uri.parse(bookUri), "r")?.use { true } ?: false
+    } catch (_: java.io.FileNotFoundException) {
+        false
+    } catch (_: SecurityException) {
+        true
+    } catch (_: Exception) {
+        true
+    }
+
+    private fun downloadKey(book: OpdsBook): DownloadedBookKey? {
+        book.downloadedRecord?.let { return it.key }
+        val libraryIdentity = selectedLibraryHref ?: return null
+        val bookId = book.metadata.firstOrNull { it.name.equals("ID", ignoreCase = true) }
+            ?.value?.takeIf(String::isNotBlank) ?: return null
+        val source = baseUrl ?: return null
+        val server = URL(source)
+        val serverIdentity = server.protocol.lowercase() + "://" +
+            server.host.lowercase() + ":" + server.port
+        return DownloadedBookKey(serverIdentity, libraryIdentity, bookId)
+    }
+
+    private fun isBookDownloaded(book: OpdsBook): Boolean =
+        downloadKey(book)?.let(downloadedBookKeys::contains) == true
+
+    private fun updateDownloadButton(book: OpdsBook) {
+        val key = downloadKey(book)
+        val downloaded = key != null && downloadedBookKeys.contains(key)
+        val downloading = key != null && activeDownload?.key == key
+        val queued = key != null && downloadQueue.any { it.key == key }
+        downloadButton.text = getString(
+            when {
+                downloaded -> R.string.downloaded_label
+                downloading -> R.string.downloading_book
+                queued -> R.string.queued_for_download
+                else -> R.string.download_book
+            }
+        )
+        downloadButton.isEnabled =
+            book.acquisitions.isNotEmpty() && !downloaded && !downloading && !queued
+        readButton.isEnabled = downloaded
+        updateDownloadQueueStatus()
+    }
+
+    private fun updateDownloadQueueStatus() {
+        val outstandingCount = downloadQueue.size + if (activeDownload != null) 1 else 0
+        updateDownloadActivityIndicator(outstandingCount)
+        if (!::downloadQueueStatus.isInitialized) return
+        downloadQueueStatus.visibility = if (outstandingCount == 0) View.GONE else View.VISIBLE
+        if (outstandingCount > 0) {
+            downloadQueueStatus.text = getString(R.string.download_queue_status, outstandingCount)
+        }
+    }
+
+    private fun updateDownloadActivityIndicator(outstandingCount: Int) {
+        if (!::downloadActivityIndicator.isInitialized) return
+        downloadActivityIndicator.visibility =
+            if (activeDownload != null) View.VISIBLE else View.GONE
+        if (activeDownload != null) {
+            downloadActivityLabel.text = getString(R.string.downloads_running_count, outstandingCount)
+            downloadActivityIndicator.contentDescription =
+                getString(R.string.downloads_running_count, outstandingCount)
+        }
+    }
+
+    private fun isBookSelected(book: OpdsBook): Boolean =
+        downloadKey(book)?.let(selectedBooks::containsKey) == true
+
+    private fun onBookItemTapped(book: OpdsBook) {
+        if (selectedBooks.isNotEmpty()) {
+            toggleBookSelection(book)
+        } else {
+            showBookDetails(book)
+        }
+    }
+
+    private fun toggleBookSelection(book: OpdsBook) {
+        if (isBookDownloaded(book)) return
+        val key = downloadKey(book) ?: return
+        if (selectedBooks.containsKey(key)) {
+            selectedBooks.remove(key)
+        } else {
+            selectedBooks[key] = book
+        }
+        refreshBookSelection()
+    }
+
+    private fun refreshBookSelection() {
+        val page = currentBooksPage ?: return
+        val scrollY = booksScrollView.scrollY
+        displayBooksPage(page, currentPageStart)
+        booksScrollView.post { booksScrollView.scrollTo(0, scrollY) }
+        updateBulkDownloadButton()
+    }
+
+    private fun updateBulkDownloadButton() {
+        if (!::bulkDownloadButton.isInitialized) return
+        val count = selectedBooks.size
+        bulkDownloadButton.visibility =
+            if (count > 0 && !showingDetails) View.VISIBLE else View.GONE
+        if (count > 0) {
+            bulkDownloadButton.text = getString(R.string.download_selected_count, count)
+            bulkDownloadButton.contentDescription =
+                getString(R.string.download_selected_count, count)
+        }
+    }
+
+    private fun enqueueSelectedBooks() {
+        val folderUri = settings.getString(KEY_LOCAL_FOLDER_URI, null)?.let(Uri::parse)
+        if (folderUri == null) {
+            Toast.makeText(this, R.string.choose_local_folder_first, Toast.LENGTH_LONG).show()
+            setDrawerOpen(true)
+            return
+        }
+        val booksToQueue = selectedBooks.values.toList()
+        var addedCount = 0
+        booksToQueue.forEach { book ->
+            val acquisition = book.acquisitions.firstOrNull() ?: return@forEach
+            if (downloadBook(book, acquisition, folderUri)) addedCount++
+        }
+        selectedBooks.clear()
+        refreshBookSelection()
+        if (addedCount > 0) {
+            Toast.makeText(
+                this,
+                getString(R.string.bulk_download_added, addedCount),
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun openDownloadedBook(book: OpdsBook) {
+        val key = downloadKey(book) ?: return
+        val record = book.downloadedRecord ?: downloadedBookRecords[key] ?: return
+        val mimeType = when (record.format.uppercase()) {
+            "EPUB" -> "application/epub+zip"
+            "PDF" -> "application/pdf"
+            "MOBI" -> "application/x-mobipocket-ebook"
+            "AZW", "AZW3" -> "application/vnd.amazon.ebook"
+            else -> MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(record.format.lowercase())
+                ?: "application/octet-stream"
+        }
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(Uri.parse(record.bookUri), mimeType)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, R.string.no_reader_app, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun chooseBookFormat(book: OpdsBook) {
+        val folderUri = settings.getString(KEY_LOCAL_FOLDER_URI, null)?.let(Uri::parse)
+        if (folderUri == null) {
+            Toast.makeText(this, R.string.choose_local_folder_first, Toast.LENGTH_LONG).show()
+            setDrawerOpen(true)
+            return
+        }
+        val formats = book.acquisitions.distinctBy(OpdsAcquisition::href)
+        when (formats.size) {
+            0 -> Toast.makeText(this, R.string.no_downloadable_formats, Toast.LENGTH_LONG).show()
+            1 -> downloadBook(book, formats.first(), folderUri)
+            else -> AlertDialog.Builder(this)
+                .setTitle(R.string.choose_download_format)
+                .setItems(formats.map(OpdsAcquisition::format).toTypedArray()) { _, index ->
+                    downloadBook(book, formats[index], folderUri)
+                }
+                .show()
+        }
+    }
+
+    private fun downloadBook(
+        book: OpdsBook,
+        acquisition: OpdsAcquisition,
+        folderUri: Uri
+    ): Boolean {
+        val serverBaseUrl = baseUrl ?: return false
+        val key = downloadKey(book)
+        if (key == null) {
+            Toast.makeText(this, R.string.book_id_missing, Toast.LENGTH_LONG).show()
+            return false
+        }
+        if (downloadedBookKeys.contains(key) ||
+            activeDownload?.key == key ||
+            downloadQueue.any { it.key == key }
+        ) {
+            return false
+        }
+
+        downloadQueue.add(
+            DownloadRequest(book, acquisition, folderUri, serverBaseUrl, key)
+        )
+        currentDetailBook?.takeIf { it === book }?.let(::updateDownloadButton)
+        updateDownloadQueueStatus()
+        if (activeDownload == null) startNextDownload()
+        return true
+    }
+
+    private fun startNextDownload() {
+        if (activeDownload != null || downloadQueue.isEmpty()) return
+        val request = downloadQueue.removeAt(0)
+        activeDownload = request
+        currentDetailBook?.takeIf { showingDetails }?.let(::updateDownloadButton)
+        updateDownloadQueueStatus()
+
+        downloadExecutor.execute {
+            val result = runCatching {
+                val files = saveBookAndMetadata(
+                    request.book,
+                    request.acquisition,
+                    request.folderUri,
+                    request.serverBaseUrl
+                )
+                val cachedCoverUri = runCatching {
+                    cacheBookCover(request.book, request.serverBaseUrl, request.key)
+                }.getOrNull()
+                val record = DownloadedBookRecord(
+                    key = request.key,
+                    title = request.book.title,
+                    format = request.acquisition.format,
+                    bookUri = files.bookUri.toString(),
+                    opfUri = "",
+                    authors = request.book.authors,
+                    metadata = request.book.metadata + OpdsMetadataField(
+                        "File size",
+                        formatByteCount(files.sizeBytes)
+                    ),
+                    coverHref = cachedCoverUri ?: request.book.coverHref,
+                    thumbnailHref = cachedCoverUri ?: request.book.thumbnailHref
+                )
+                downloadedBooksDatabase.recordDownload(record)
+                record
+            }
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                activeDownload = null
+                updateDownloadQueueStatus()
+                result.getOrNull()?.let { record ->
+                    downloadedBookKeys.add(record.key)
+                    downloadedBookRecords[record.key] = record
+                    val previousScrollY = booksScrollView.scrollY
+                    if (isLocalLibrarySelected) {
+                        showLocalLibrary()
+                    } else {
+                        currentBooksPage?.let { page -> displayBooksPage(page, currentPageStart) }
+                    }
+                    booksScrollView.post {
+                        booksScrollView.scrollTo(0, previousScrollY)
+                    }
+                }
+                currentDetailBook?.takeIf { showingDetails }?.let(::updateDownloadButton)
+                val message = result.fold(
+                    onSuccess = {
+                        val embedded = it.format.equals("EPUB", ignoreCase = true) ||
+                            it.format.equals("PDF", ignoreCase = true)
+                        getString(
+                            if (embedded) R.string.book_downloaded else R.string.book_downloaded_without_metadata,
+                            it.title
+                        )
+                    },
+                    onFailure = {
+                        getString(
+                            R.string.book_download_failed,
+                            it.localizedMessage ?: getString(R.string.unknown_error)
+                        )
+                    }
+                )
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                startNextDownload()
+            }
+        }
+    }
+
+    private fun saveBookAndMetadata(
+        book: OpdsBook,
+        acquisition: OpdsAcquisition,
+        folderUri: Uri,
+        serverBaseUrl: String
+    ): DownloadedFiles {
+        val resolver = contentResolver
+        val treeDocumentId = DocumentsContract.getTreeDocumentId(folderUri)
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(folderUri, treeDocumentId)
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(folderUri, treeDocumentId)
+        val existingNames = resolver.query(
+            childrenUri,
+            arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            buildSet {
+                val nameColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                while (cursor.moveToNext()) {
+                    if (nameColumn >= 0) add(cursor.getString(nameColumn))
+                }
+            }
+        }.orEmpty()
+
+        val baseName = uniqueBookBaseName(sanitizeFileName(book.title), existingNames)
+        val extension = acquisition.format.lowercase()
+            .replace(Regex("[^a-z0-9]+"), "")
+            .ifBlank { "book" }
+        val bookFileName = "$baseName.$extension"
+        val token = System.currentTimeMillis().toString()
+        val downloadedFile = File.createTempFile("opds-download-", ".$extension", cacheDir)
+        var embeddedFile: File? = null
+        var temporaryBookUri: Uri? = null
+        var finalBookUri: Uri? = null
+        var connection: HttpURLConnection? = null
+
+        try {
+            val sourceUrl = URL(URL(serverBaseUrl), acquisition.href)
+            connection = sourceUrl.openConnection() as HttpURLConnection
+            connection.connectTimeout = CONNECTION_TIMEOUT_MS
+            connection.readTimeout = CONNECTION_TIMEOUT_MS
+            connection.requestMethod = "GET"
+            val responseCode = connection.responseCode
+            if (responseCode !in 200..299) {
+                throw IOException(getString(R.string.opds_response_http_error, responseCode))
+            }
+            connection.inputStream.use { input ->
+                FileOutputStream(downloadedFile).use(input::copyTo)
+            }
+            connection.disconnect()
+            connection = null
+
+            val fileToSave = when (acquisition.format.uppercase()) {
+                "EPUB" -> {
+                    embeddedFile = File.createTempFile("opds-embedded-", ".epub", cacheDir)
+                    BookMetadataEmbedder(this).embedEpub(downloadedFile, embeddedFile, book)
+                    embeddedFile
+                }
+                "PDF" -> {
+                    embeddedFile = File.createTempFile("opds-embedded-", ".pdf", cacheDir)
+                    BookMetadataEmbedder(this).embedPdf(downloadedFile, embeddedFile, book)
+                    embeddedFile
+                }
+                else -> downloadedFile
+            }
+
+            temporaryBookUri = DocumentsContract.createDocument(
+                resolver,
+                parentUri,
+                acquisition.mimeType ?: "application/octet-stream",
+                ".$baseName.$token.part"
+            ) ?: throw IOException(getString(R.string.local_file_create_failed))
+            FileInputStream(fileToSave).use { input ->
+                resolver.openOutputStream(temporaryBookUri, "w")?.use(input::copyTo)
+                    ?: throw IOException(getString(R.string.local_file_create_failed))
+            }
+
+            finalBookUri = DocumentsContract.renameDocument(resolver, temporaryBookUri, bookFileName)
+                ?: throw IOException(getString(R.string.local_file_rename_failed))
+            temporaryBookUri = null
+            return DownloadedFiles(finalBookUri, fileToSave.length())
+        } catch (error: Exception) {
+            temporaryBookUri?.let { runCatching { DocumentsContract.deleteDocument(resolver, it) } }
+            finalBookUri?.let { runCatching { DocumentsContract.deleteDocument(resolver, it) } }
+            throw error
+        } finally {
+            connection?.disconnect()
+            downloadedFile.delete()
+            embeddedFile?.delete()
+        }
+    }
+
+    private fun uniqueBookBaseName(title: String, existingNames: Set<String>): String {
+        var candidate = title
+        var suffix = 2
+        while (existingNames.contains("$candidate.opf") ||
+            existingNames.any { it.substringBeforeLast('.', it).equals(candidate, ignoreCase = true) }
+        ) {
+            candidate = "$title ($suffix)"
+            suffix++
+        }
+        return candidate
+    }
+
+    private fun formatMetadataFileSize(value: String): String =
+        value.toLongOrNull()?.takeIf { it >= 0 }?.let(::formatByteCount) ?: value
+
+    private fun formatByteCount(bytes: Long): String {
+        if (bytes < 1024) return "$bytes B"
+        val units = arrayOf("KB", "MB", "GB", "TB")
+        var amount = bytes.toDouble()
+        var unitIndex = -1
+        do {
+            amount /= 1024.0
+            unitIndex++
+        } while (amount >= 1024.0 && unitIndex < units.lastIndex)
+        return String.format(java.util.Locale.getDefault(), "%.1f %s", amount, units[unitIndex])
+    }
+
+    private fun sanitizeFileName(value: String): String =
+        value.replace(Regex("[\\\\/:*?\\\"<>|]"), "_")
+            .trim().trim('.')
+            .take(120)
+            .ifBlank { "book" }
+
+    private data class DownloadedFiles(val bookUri: Uri, val sizeBytes: Long)
+
     private fun showBookList() {
         if (!showingDetails) return
         showingDetails = false
+        currentDetailBook = null
         navButton.text = "☰"
         navButton.textSize = 26f
         navButton.contentDescription = getString(R.string.open_settings)
         toolbarTitle.text = getString(R.string.app_name)
         screenContainer.removeAllViews()
         screenContainer.addView(browseScreen, FrameLayout.LayoutParams(-1, -1))
+        screenContainer.addView(
+            bulkDownloadButton,
+            FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
+                setMargins(0, 0, dp(18), dp(76))
+            }
+        )
+        updateBulkDownloadButton()
     }
 
-    private fun loadCoverAsync(imageView: ImageView, serverBaseUrl: String, href: String) {
+    private fun loadCoverAsync(imageView: ImageView, serverBaseUrl: String?, href: String) {
         coverExecutor.execute {
             val bitmap = runCatching {
-                downloadCover(URL(URL(serverBaseUrl), href))
+                val uri = Uri.parse(href)
+                when (uri.scheme) {
+                    "file" -> uri.path?.let(BitmapFactory::decodeFile)
+                    "content" -> contentResolver.openInputStream(uri)?.use(BitmapFactory::decodeStream)
+                    else -> serverBaseUrl?.let { base ->
+                        downloadCover(URL(URL(base), href))
+                    }
+                }
             }.getOrNull()
             if (bitmap != null) {
                 mainHandler.post {
@@ -643,6 +2128,37 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
+        }
+    }
+
+    private fun cacheBookCover(
+        book: OpdsBook,
+        serverBaseUrl: String,
+        key: DownloadedBookKey
+    ): String? {
+        val href = book.coverHref ?: book.thumbnailHref ?: return null
+        val bitmap = downloadCover(URL(URL(serverBaseUrl), href)) ?: return null
+        val keyBytes = "${key.serverIdentity}|${key.libraryIdentity}|${key.bookId}".toByteArray()
+        val fileName = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(keyBytes)
+            .joinToString("") { byte -> "%02x".format(byte) } + ".png"
+        val coverDirectory = File(filesDir, "book-covers")
+        if (!coverDirectory.exists() && !coverDirectory.mkdirs()) return null
+        val coverFile = File(coverDirectory, fileName)
+        FileOutputStream(coverFile).use { output ->
+            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) return null
+        }
+        return Uri.fromFile(coverFile).toString()
+    }
+
+    private fun deleteCachedBookCover(coverUri: String?) {
+        if (coverUri.isNullOrBlank()) return
+        val uri = Uri.parse(coverUri)
+        if (uri.scheme != "file") return
+        val coverFile = uri.path?.let(::File) ?: return
+        val coverDirectory = File(filesDir, "book-covers").canonicalFile
+        if (coverFile.canonicalFile.parentFile == coverDirectory) {
+            coverFile.delete()
         }
     }
 
@@ -677,40 +2193,54 @@ class MainActivity : AppCompatActivity() {
 
     private fun resetBookList(messageResId: Int, vararg formatArgs: Any) {
         bookRows.removeAllViews()
+        currentBooksPage = null
         bookRows.addView(TextView(this).apply {
             text = getString(messageResId, *formatArgs)
             textSize = 16f
             setTextColor(Color.rgb(105, 112, 120))
             setPadding(dp(20), dp(24), dp(20), dp(24))
         }, LinearLayout.LayoutParams(-1, -2))
-        loadedBookCount = 0
         nextBooksHref = null
+        previousBooksHref = null
+        totalBookCount = null
+        currentPageStart = 1
+        currentPageSize = 0
         isLoadingBooks = false
-        loadMoreButton.visibility = View.GONE
-        loadMoreButton.isEnabled = true
-        loadMoreButton.setText(R.string.load_more)
+        pageIndicator.text = ""
+        updatePaginationButtons()
     }
 
     private fun <T> fetchXml(url: URL, parse: (java.io.InputStream) -> T): T {
-        val connection = url.openConnection() as HttpURLConnection
-        connection.connectTimeout = CONNECTION_TIMEOUT_MS
-        connection.readTimeout = CONNECTION_TIMEOUT_MS
-        connection.requestMethod = "GET"
-        connection.setRequestProperty("Accept", "application/atom+xml")
-        try {
-            val responseCode = connection.responseCode
-            if (responseCode !in 200..299) {
-                throw IOException(getString(R.string.opds_response_http_error, responseCode))
+        var attempt = 0
+        while (true) {
+            val connection = url.openConnection() as HttpURLConnection
+            connection.connectTimeout = CONNECTION_TIMEOUT_MS
+            connection.readTimeout = CONNECTION_TIMEOUT_MS
+            connection.requestMethod = "GET"
+            connection.setRequestProperty("Accept", "application/atom+xml")
+            try {
+                val responseCode = connection.responseCode
+                if (responseCode == HttpURLConnection.HTTP_CLIENT_TIMEOUT && attempt == 0) {
+                    attempt++
+                    Thread.sleep(300)
+                    continue
+                }
+                if (responseCode !in 200..299) {
+                    throw IOException(getString(R.string.opds_response_http_error, responseCode))
+                }
+                return connection.inputStream.use(parse)
+            } finally {
+                connection.disconnect()
             }
-            return connection.inputStream.use(parse)
-        } finally {
-            connection.disconnect()
         }
     }
 
     override fun onDestroy() {
+        searchRunnable?.let(mainHandler::removeCallbacks)
         connectionExecutor.shutdownNow()
+        downloadExecutor.shutdownNow()
         coverExecutor.shutdownNow()
+        downloadedBooksDatabase.close()
         super.onDestroy()
     }
 
@@ -746,5 +2276,12 @@ class MainActivity : AppCompatActivity() {
         const val CONNECTION_TIMEOUT_MS = 7_000
         const val COVER_DOWNLOAD_THREADS = 4
         const val MAX_COVER_SIZE_PX = 600
+        const val GRID_VIEW_POSITION = 1
+        const val SEARCH_DEBOUNCE_MS = 450L
+        const val LOCAL_LIBRARY_PAGE_SIZE = 50
+        const val APP_PAGE_SIZE = 50
+        const val MAX_FEED_PAGES_PER_APP_PAGE = 100
+        const val REMOTE_PAGE_LINK = "app:remote-page"
+        const val LOCAL_LIBRARY_PAGE_HREF = "local-library-page"
     }
 }

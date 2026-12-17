@@ -415,7 +415,7 @@ class MainActivity : AppCompatActivity() {
         updateSortDirectionButton()
         toolbarControls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
             addView(librarySpinner, LinearLayout.LayoutParams(0, dp(56), 1f))
             addView(sortSpinner, LinearLayout.LayoutParams(0, dp(56), 1f))
             addView(sortDirectionButton, LinearLayout.LayoutParams(dp(40), dp(56)))
@@ -521,7 +521,7 @@ class MainActivity : AppCompatActivity() {
         }
         val settingsContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(8), dp(24), dp(24))
+            setPadding(dp(16), dp(8), dp(16), dp(24))
         }
         settingsContent.addView(TextView(this).apply {
             text = getString(R.string.server_settings_title)
@@ -536,7 +536,8 @@ class MainActivity : AppCompatActivity() {
             getString(R.string.host_label),
             getString(R.string.host_hint),
             settings.getString(KEY_HOST, "").orEmpty(),
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
+            fieldEms = 20
         )
         hostField.addTextChangedListener(settingsWatcher(KEY_HOST))
 
@@ -545,7 +546,8 @@ class MainActivity : AppCompatActivity() {
             getString(R.string.port_label),
             getString(R.string.port_hint),
             settings.getString(KEY_PORT, "").orEmpty(),
-            InputType.TYPE_CLASS_NUMBER
+            InputType.TYPE_CLASS_NUMBER,
+            fieldEms = 8
         )
         portField.addTextChangedListener(settingsWatcher(KEY_PORT))
 
@@ -589,16 +591,26 @@ class MainActivity : AppCompatActivity() {
         localFolderStatus = TextView(this).apply {
             textSize = 14f
             setTextColor(Color.rgb(105, 112, 120))
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.TOP
+            setTextIsSelectable(true)
+            setPadding(0, dp(8), 0, dp(12))
         }
-        settingsContent.addView(localFolderStatus, LinearLayout.LayoutParams(-1, dp(56)))
+        settingsContent.addView(localFolderStatus, LinearLayout.LayoutParams(-1, -2))
         settings.getString(KEY_LOCAL_FOLDER_URI, null)?.let { savedUri ->
             updateLocalFolderStatus(Uri.parse(savedUri))
         } ?: localFolderStatus.setText(R.string.local_folder_not_selected)
 
         settingsScreen = ScrollView(this).apply {
             isFillViewport = true
-            addView(settingsContent)
+            val settingsColumn = FrameLayout(this@MainActivity)
+            val settingsWidth = minOf(dp(360), resources.displayMetrics.widthPixels - dp(32))
+            settingsColumn.addView(
+                settingsContent,
+                FrameLayout.LayoutParams(settingsWidth, -2, Gravity.TOP or Gravity.START).apply {
+                    marginStart = dp(16)
+                }
+            )
+            addView(settingsColumn, FrameLayout.LayoutParams(-1, -2))
         }
 
         drawer.addView(TextView(this).apply {
@@ -646,11 +658,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateLocalFolderStatus(uri: Uri) {
-        val folderName = uri.lastPathSegment
-            ?.substringAfterLast(':')
-            ?.takeIf(String::isNotBlank)
-            ?: uri.toString()
-        localFolderStatus.text = getString(R.string.local_folder_selected, folderName)
+        val documentId = runCatching {
+            DocumentsContract.getTreeDocumentId(uri)
+        }.getOrNull()
+        val folderPath = documentId?.let { id ->
+            if (':' !in id) {
+                uri.toString()
+            } else {
+                val volume = id.substringBefore(':')
+                val relativePath = id.substringAfter(':').trim('/')
+                val rootPath = when {
+                    volume.equals("primary", ignoreCase = true) -> "/storage/emulated/0"
+                    volume.equals("raw", ignoreCase = true) -> ""
+                    else -> "/storage/$volume"
+                }
+                when {
+                    volume.equals("raw", ignoreCase = true) -> "/$relativePath".trimEnd('/')
+                    relativePath.isBlank() -> rootPath
+                    else -> "$rootPath/$relativePath"
+                }
+            }
+        }?.takeIf(String::isNotBlank) ?: uri.toString()
+        localFolderStatus.text = getString(R.string.local_folder_selected, folderPath)
     }
 
     private fun addSettingField(
@@ -658,7 +687,8 @@ class MainActivity : AppCompatActivity() {
         label: String,
         hint: String,
         value: String,
-        inputType: Int
+        inputType: Int,
+        fieldEms: Int? = null
     ): EditText {
         parent.addView(TextView(this).apply {
             text = label
@@ -674,10 +704,11 @@ class MainActivity : AppCompatActivity() {
             setSingleLine(true)
             setTextColor(Color.rgb(35, 47, 62))
             setHintTextColor(Color.rgb(130, 138, 146))
+            fieldEms?.let(::setEms)
         }.also {
             parent.addView(
                 it,
-                LinearLayout.LayoutParams(-1, dp(56)).apply {
+                LinearLayout.LayoutParams(if (fieldEms == null) -1 else -2, dp(56)).apply {
                     bottomMargin = dp(20)
                 }
             )
@@ -1010,7 +1041,9 @@ class MainActivity : AppCompatActivity() {
         val requestGeneration = resetRemotePages()
         currentListingHref = null
         currentLibraryBooksHref = null
-        resetBookList(R.string.loading_books)
+        if (currentSection == MainSection.OPDS_BROWSER) {
+            resetBookList(R.string.loading_books)
+        }
         connectionStatus.setText(R.string.loading_books)
 
         connectionExecutor.execute {
@@ -1035,10 +1068,12 @@ class MainActivity : AppCompatActivity() {
                 }
                 val resultPair = result.getOrNull()
                 if (resultPair == null) {
-                    showBooksMessage(
-                        R.string.connection_failed,
-                        result.exceptionOrNull()?.localizedMessage ?: getString(R.string.unknown_error)
-                    )
+                    if (currentSection == MainSection.OPDS_BROWSER) {
+                        showBooksMessage(
+                            R.string.connection_failed,
+                            result.exceptionOrNull()?.localizedMessage ?: getString(R.string.unknown_error)
+                        )
+                    }
                     connectionStatus.text = getString(
                         R.string.connection_failed,
                         result.exceptionOrNull()?.localizedMessage ?: getString(R.string.unknown_error)
@@ -1107,8 +1142,10 @@ class MainActivity : AppCompatActivity() {
                     val errorMessage = result.exceptionOrNull()?.localizedMessage
                         ?: getString(R.string.unknown_error)
                     if (currentSearchText.isNotBlank() && errorMessage.contains("HTTP 404")) {
-                        showBooksMessage(R.string.no_books_found)
-                        pageIndicator.text = getString(R.string.book_count, 0)
+                        if (currentSection == MainSection.OPDS_BROWSER) {
+                            showBooksMessage(R.string.no_books_found)
+                            pageIndicator.text = getString(R.string.book_count, 0)
+                        }
                         connectionStatus.setText(R.string.no_books_found)
                     } else {
                         updatePaginationButtons()

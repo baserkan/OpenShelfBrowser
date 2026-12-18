@@ -167,6 +167,14 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        bookSortCriterion = settings.getString(KEY_SORT_CRITERION, null)
+            ?.let { storedValue -> runCatching { BookSortCriterion.valueOf(storedValue) }.getOrNull() }
+            ?: BookSortCriterion.TITLE
+        sortDescending = settings.getBoolean(
+            KEY_SORT_DESCENDING,
+            bookSortCriterion == BookSortCriterion.DATE
+        )
+
         folderPickerLauncher = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
             if (uri != null) {
                 runCatching {
@@ -265,11 +273,17 @@ class MainActivity : AppCompatActivity() {
                     id: Long
                 ) {
                     val library = libraries.getOrNull(position) ?: return
+                    if (position != librarySpinner.selectedItemPosition) return
                     isLocalLibrarySelected = false
                     searchField.isEnabled = true
                     searchButton.isEnabled = true
                     if (selectedLibraryHref != library.href) {
                         selectedLibraryHref = library.href
+                        baseUrl?.let { serverBaseUrl ->
+                            settings.edit()
+                                .putString(selectedLibraryPreferenceKey(serverBaseUrl), library.href)
+                                .apply()
+                        }
                         currentRemoteBooksPage = null
                         resetSearchForLibrary()
                         loadBooks(library)
@@ -394,6 +408,10 @@ class MainActivity : AppCompatActivity() {
                     if (bookSortCriterion == selected) return
                     bookSortCriterion = selected
                     sortDescending = selected == BookSortCriterion.DATE
+                    settings.edit()
+                        .putString(KEY_SORT_CRITERION, selected.name)
+                        .putBoolean(KEY_SORT_DESCENDING, sortDescending)
+                        .apply()
                     updateSortDirectionButton()
                     refreshCurrentBookSort()
                 }
@@ -408,6 +426,7 @@ class MainActivity : AppCompatActivity() {
             contentDescription = getString(R.string.switch_sort_descending)
             setOnClickListener {
                 sortDescending = !sortDescending
+                settings.edit().putBoolean(KEY_SORT_DESCENDING, sortDescending).apply()
                 updateSortDirectionButton()
                 refreshCurrentBookSort()
             }
@@ -787,11 +806,15 @@ class MainActivity : AppCompatActivity() {
                     librarySpinner.isEnabled = true
                     searchField.isEnabled = true
                     searchButton.isEnabled = true
-                    librarySpinner.setSelection(0)
-                    if (selectedLibraryHref != libraries.first().href) {
-                        selectedLibraryHref = libraries.first().href
-                        loadBooks(libraries.first())
-                    }
+                    val selectedLibraryKey = selectedLibraryPreferenceKey(requestedBaseUrl)
+                    val savedLibraryHref = settings.getString(selectedLibraryKey, null)
+                    val selectedLibraryIndex = libraries.indexOfFirst { it.href == savedLibraryHref }
+                        .takeIf { it >= 0 } ?: 0
+                    val selectedLibrary = libraries[selectedLibraryIndex]
+                    selectedLibraryHref = selectedLibrary.href
+                    settings.edit().putString(selectedLibraryKey, selectedLibrary.href).apply()
+                    librarySpinner.setSelection(selectedLibraryIndex, false)
+                    loadBooks(selectedLibrary)
                     connectionStatus.text = getString(
                         R.string.libraries_loaded,
                         libraries.size
@@ -2050,7 +2073,8 @@ class MainActivity : AppCompatActivity() {
     private fun reconcileDownloadedBooks(): List<DownloadedBookRecord> {
         val savedFolderUri = settings.getString(KEY_LOCAL_FOLDER_URI, null)?.let(Uri::parse)
         val scan = savedFolderUri?.let { LocalBookScanner(contentResolver).scan(it) }
-        val recordsByUri = downloadedBooksDatabase.getAllRecords().associateBy { it.bookUri }.toMutableMap()
+        val recordsByUri = downloadedBooksDatabase.getAllRecords()
+            .associateBy { it.bookUri }.toMutableMap()
         val validRecords = mutableListOf<DownloadedBookRecord>()
         recordsByUri.values.forEach { record ->
             if (isLocalBookFileAvailable(record.bookUri)) {
@@ -2574,7 +2598,18 @@ class MainActivity : AppCompatActivity() {
             val bitmap = runCatching {
                 val uri = Uri.parse(href)
                 when (uri.scheme) {
-                    "file" -> uri.path?.let(BitmapFactory::decodeFile)
+                    "file" -> uri.path?.let { path ->
+                        val originalFile = File(path)
+                        val file = if (originalFile.canRead()) {
+                            originalFile
+                        } else if (originalFile.parentFile?.name == "book-covers") {
+                            File(File(filesDir, "book-covers"), originalFile.name)
+                                .takeIf { it.isFile && it.canRead() }
+                        } else {
+                            null
+                        }
+                        file?.let { BitmapFactory.decodeFile(it.path) }
+                    }
                     "content" -> contentResolver.openInputStream(uri)?.use(BitmapFactory::decodeStream)
                     else -> serverBaseUrl?.let { base ->
                         downloadCover(URL(URL(base), href))
@@ -2920,6 +2955,9 @@ class MainActivity : AppCompatActivity() {
             .start()
     }
 
+    private fun selectedLibraryPreferenceKey(serverBaseUrl: String): String =
+        KEY_SELECTED_LIBRARY_PREFIX + Uri.encode(serverBaseUrl.lowercase(Locale.ROOT))
+
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
 
@@ -2927,6 +2965,9 @@ class MainActivity : AppCompatActivity() {
         const val KEY_HOST = "host"
         const val KEY_PORT = "port"
         const val KEY_LOCAL_FOLDER_URI = "local_folder_uri"
+        const val KEY_SORT_CRITERION = "sort_criterion"
+        const val KEY_SORT_DESCENDING = "sort_descending"
+        const val KEY_SELECTED_LIBRARY_PREFIX = "selected_library_"
         const val CONNECTION_TIMEOUT_MS = 7_000
         const val COVER_DOWNLOAD_THREADS = 4
         const val MAX_COVER_SIZE_PX = 600

@@ -1,4 +1,4 @@
-package com.example.opdsbrowser
+package com.openshelf.browser
 
 import org.junit.Test
 

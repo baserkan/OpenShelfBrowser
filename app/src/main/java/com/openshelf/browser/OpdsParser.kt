@@ -1,4 +1,4 @@
-package com.example.opdsbrowser
+package com.openshelf.browser
 
 import android.util.Xml
 import org.xmlpull.v1.XmlPullParser

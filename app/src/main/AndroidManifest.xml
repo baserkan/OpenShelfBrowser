@@ -12,7 +12,7 @@
         android:label="@string/app_name"
         android:roundIcon="@drawable/ic_launcher_art"
         android:supportsRtl="true"
-        android:theme="@style/Theme.OPDSBrowser"
+        android:theme="@style/Theme.OpenShelfBrowser"
         android:usesCleartextTraffic="true">
         <activity
             android:name=".MainActivity"

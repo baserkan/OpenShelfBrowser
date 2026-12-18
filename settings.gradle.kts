@@ -22,5 +22,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "OPDSBrowser"
+rootProject.name = "OpenShelfBrowser"
 include(":app")

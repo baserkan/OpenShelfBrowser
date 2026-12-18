@@ -3,13 +3,13 @@ plugins {
 }
 
 android {
-    namespace = "com.example.opdsbrowser"
+    namespace = "com.openshelf.browser"
     compileSdk {
         version = release(37)
     }
 
     defaultConfig {
-        applicationId = "com.example.opdsbrowser"
+        applicationId = "com.openshelf.browser"
         minSdk = 23
         targetSdk = 37
         versionCode = 1

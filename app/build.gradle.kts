@@ -8,6 +8,8 @@ android {
         version = release(37)
     }
 
+    sourceSets["main"].assets.srcDir("../licenses")
+
     defaultConfig {
         applicationId = "com.openshelf.browser"
         minSdk = 23

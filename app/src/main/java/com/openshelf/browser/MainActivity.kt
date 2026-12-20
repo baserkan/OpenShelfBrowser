@@ -58,7 +58,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
-    private enum class MainSection { LIBRARY, OPDS_BROWSER, SETTINGS }
+    private enum class MainSection { LIBRARY, OPDS_BROWSER, SETTINGS, LICENSES }
 
     private enum class BookSortCriterion {
         AUTHORS, DATE, HAS_COVER, ID, LANGUAGES, MODIFIED, PAGES, PUBLISHED,
@@ -124,6 +124,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var screenContainer: FrameLayout
     private lateinit var browseScreen: LinearLayout
     private lateinit var settingsScreen: ScrollView
+    private lateinit var licensesScreen: ScrollView
     private var currentRemoteBooksPage: OpdsBooksPage? = null
     private var currentSection = MainSection.LIBRARY
     private var showingDetails = false
@@ -632,6 +633,8 @@ class MainActivity : AppCompatActivity() {
             addView(settingsColumn, FrameLayout.LayoutParams(-1, -2))
         }
 
+        licensesScreen = createLicensesScreen()
+
         drawer.addView(TextView(this).apply {
             text = getString(R.string.app_name)
             textSize = 22f
@@ -646,6 +649,7 @@ class MainActivity : AppCompatActivity() {
         addDrawerItem(R.string.navigation_library, MainSection.LIBRARY)
         addDrawerItem(R.string.navigation_opds, MainSection.OPDS_BROWSER)
         addDrawerItem(R.string.navigation_settings, MainSection.SETTINGS)
+        addDrawerItem(R.string.navigation_licenses, MainSection.LICENSES)
         root.addView(drawer, FrameLayout.LayoutParams(dp(320), -1, Gravity.START))
         drawer.post { drawer.translationX = -drawer.width.toFloat() }
 
@@ -2590,6 +2594,13 @@ class MainActivity : AppCompatActivity() {
                 bulkDownloadButton.visibility = View.GONE
                 screenContainer.addView(settingsScreen, FrameLayout.LayoutParams(-1, -1))
             }
+            MainSection.LICENSES -> {
+                toolbarTitle.text = getString(R.string.navigation_licenses)
+                toolbarTitle.visibility = View.VISIBLE
+                applyToolbarControlsForSection(currentSection)
+                bulkDownloadButton.visibility = View.GONE
+                screenContainer.addView(licensesScreen, FrameLayout.LayoutParams(-1, -1))
+            }
         }
     }
 
@@ -2859,7 +2870,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyToolbarControlsForSection(section: MainSection) {
-        val visibleControls = section != MainSection.SETTINGS
+        val visibleControls = section != MainSection.SETTINGS && section != MainSection.LICENSES
         toolbarControls.visibility = if (visibleControls) View.VISIBLE else View.GONE
         librarySpinner.visibility =
             if (section == MainSection.OPDS_BROWSER) View.VISIBLE else View.GONE
@@ -2940,6 +2951,94 @@ class MainActivity : AppCompatActivity() {
                 screenContainer.removeAllViews()
                 screenContainer.addView(settingsScreen, FrameLayout.LayoutParams(-1, -1))
             }
+            MainSection.LICENSES -> {
+                toolbarTitle.text = getString(R.string.navigation_licenses)
+                toolbarTitle.visibility = View.VISIBLE
+                hideSearchField()
+                bulkDownloadButton.visibility = View.GONE
+                screenContainer.removeAllViews()
+                screenContainer.addView(licensesScreen, FrameLayout.LayoutParams(-1, -1))
+            }
+        }
+    }
+
+    private fun createLicensesScreen(): ScrollView {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(24))
+        }
+        val documents = listOf(
+            Triple(
+                "PDFBox-Android 2.0.27.0",
+                "Apache License 2.0; includes Bouncy Castle, Liberation Sans, and Unicode data notices.",
+                listOf("pdfbox-android/LICENSE.txt", "pdfbox-android/NOTICE.txt")
+            ),
+            Triple(
+                "Liberation Sans 2.1.5",
+                "SIL Open Font License 1.1",
+                listOf("liberation-fonts/LICENSE.txt")
+            ),
+            Triple(
+                "Unicode Character Database",
+                "Unicode License v3 · Scripts-10.0.0.txt",
+                listOf("unicode/LICENSE.txt")
+            ),
+            Triple(
+                "Bouncy Castle 1.72",
+                "Bouncy Castle License · bcprov, bcpkix, and bcutil",
+                listOf("bouncycastle/LICENSE.txt")
+            ),
+            Triple(
+                "Apache License 2.0 components",
+                "AndroidX libraries, Kotlin Standard Library, Kotlin Coroutines, JetBrains Annotations, Google Error Prone Annotations, and Guava ListenableFuture.",
+                listOf("apache-2.0/LICENSE.txt")
+            )
+        )
+        documents.forEach { (name, description, paths) ->
+            content.addView(TextView(this).apply {
+                text = name
+                textSize = 18f
+                gravity = Gravity.CENTER
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setTextColor(Color.rgb(35, 47, 62))
+                setPadding(0, dp(12), 0, dp(4))
+            }, LinearLayout.LayoutParams(-1, -2))
+            content.addView(TextView(this).apply {
+                text = description
+                textSize = 14f
+                gravity = Gravity.CENTER
+                setTextColor(Color.rgb(85, 91, 98))
+                setPadding(0, 0, 0, dp(8))
+            }, LinearLayout.LayoutParams(-1, -2))
+            paths.forEach { path ->
+                content.addView(TextView(this).apply {
+                    text = try {
+                        assets.open(path).bufferedReader().use { it.readText() }
+                    } catch (_: IOException) {
+                        getString(R.string.license_text_unavailable)
+                    }
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.rgb(55, 60, 67))
+                    setTextIsSelectable(true)
+                    setPadding(dp(10), dp(8), dp(10), dp(12))
+                    setBackgroundColor(Color.WHITE)
+                }, LinearLayout.LayoutParams(-1, -2).apply {
+                    bottomMargin = dp(8)
+                })
+            }
+        }
+        val contentFrame = FrameLayout(this).apply {
+            val contentWidth = minOf(dp(1200), resources.displayMetrics.widthPixels - dp(32))
+            addView(
+                content,
+                FrameLayout.LayoutParams(contentWidth, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+            )
+        }
+        return ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(Color.rgb(250, 249, 246))
+            addView(contentFrame, FrameLayout.LayoutParams(-1, -2))
         }
     }
 
